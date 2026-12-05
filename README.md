@@ -263,9 +263,9 @@ sudo systemctl start peertube-monitor
 
 1. **Monitoring** – The application watches the specified folder for new video files
 2. **Settling** – When a new file is detected, it waits for the configured settle time to ensure the file is completely written
-3. **Upload** – The video is uploaded to PeerTube with the configured metadata (video name is derived from filename)
+3. **Upload** – Settled files are queued and uploaded one at a time, with the configured metadata (video name is derived from filename)
 4. **Success** – On successful upload, the file is moved to the done folder or deleted
-5. **Failure** – On upload failure, the upload is retried up to maxRetries times, then moved to the failed folder
+5. **Failure** – On upload failure, the file is queued again after 60 seconds; after maxRetries failed attempts it is moved to the failed folder
 
 ## Building Releases with GitHub Actions
 

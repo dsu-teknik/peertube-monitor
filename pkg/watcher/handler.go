@@ -27,6 +27,8 @@ type UploadHandler struct {
     client     *peertube.Client
     config     *config.Config
     logger     *log.Logger
+
+    retryMu    sync.Mutex // guards retryCount
     retryCount map[string]int
 
     metadataTimeout time.Duration // limit for a metadata fetch before an upload
@@ -186,21 +188,28 @@ func (h *UploadHandler) handleSuccess(path string) error {
         h.logger.Printf("Deleted: %s", path)
     }
 
-    // Clear retry count
-    delete(h.retryCount, path)
+    h.clearRetryCount(path)
     return nil
+}
+
+func (h *UploadHandler) clearRetryCount(path string) {
+    h.retryMu.Lock()
+    defer h.retryMu.Unlock()
+    delete(h.retryCount, path)
 }
 
 func (h *UploadHandler) handleFailure(path string, uploadErr error) error {
     h.logger.Printf("Upload failed: %v", uploadErr)
 
     // Increment retry count
+    h.retryMu.Lock()
     h.retryCount[path]++
     retries := h.retryCount[path]
+    h.retryMu.Unlock()
 
     if retries < h.config.Watcher.MaxRetries {
         h.logger.Printf("Will retry (%d/%d)", retries, h.config.Watcher.MaxRetries)
-        return uploadErr
+        return fmt.Errorf("%w: %w", ErrUploadFailed, uploadErr)
     }
 
     // Max retries reached, move to failed folder
@@ -230,8 +239,7 @@ func (h *UploadHandler) handleFailure(path string, uploadErr error) error {
         h.logger.Printf("Renamed to: %s", failedPath)
     }
 
-    // Clear retry count
-    delete(h.retryCount, path)
+    h.clearRetryCount(path)
     return nil
 }
 

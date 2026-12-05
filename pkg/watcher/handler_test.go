@@ -25,6 +25,7 @@ import (
 type fakeServer struct {
     mu              sync.Mutex
     metadataDown    bool
+    uploadDown      bool
     categoryFetches int
     uploadInits     int
     initBody        map[string]interface{}
@@ -34,6 +35,12 @@ func (f *fakeServer) setMetadataDown(down bool) {
     f.mu.Lock()
     defer f.mu.Unlock()
     f.metadataDown = down
+}
+
+func (f *fakeServer) setUploadDown(down bool) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.uploadDown = down
 }
 
 // stats returns what the server has seen so far.
@@ -72,6 +79,10 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         fmt.Fprint(w, `{"access_token":"token"}`)
     case r.URL.Path == "/api/v1/videos/upload-resumable" && r.Method == http.MethodPost:
         f.uploadInits++
+        if f.uploadDown {
+            http.Error(w, "unavailable", http.StatusInternalServerError)
+            return
+        }
         f.initBody = nil
         json.NewDecoder(r.Body).Decode(&f.initBody)
         w.Header().Set("Location", "/api/v1/videos/upload-resumable?upload_id=1")
@@ -85,6 +96,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type handlerFixture struct {
+    cfg       *config.Config
     server    *fakeServer
     handler   *UploadHandler
     video     string
@@ -119,6 +131,7 @@ func newHandlerFixture(t *testing.T, defaults string) *handlerFixture {
 
     client := peertube.NewClient(srv.URL, "user", "pass")
     return &handlerFixture{
+        cfg:       &cfg,
         server:    fake,
         handler:   NewUploadHandler(client, &cfg, log.New(io.Discard, "", 0)),
         video:     video,
@@ -283,4 +296,61 @@ func TestHandleFileBoundsMetadataFetch(t *testing.T) {
         t.Errorf("HandleFile took %s despite a 200ms metadata timeout", elapsed)
     }
     f.assertNotUploaded(t, err)
+}
+
+func TestWatcherRetriesFailedUploadUntilMovedToFailed(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.Watcher.MaxRetries = 3
+    f.server.setUploadDown(true)
+    before, err := os.Stat(f.video)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    // The file is never touched: only the watcher's retries bring it back
+    startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+
+    failed := filepath.Join(f.failedDir, "clip.mp4")
+    waitFor(t, "file moved to failed folder", func() bool {
+        _, err := os.Stat(failed)
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times, want 3 (maxRetries)", inits)
+    }
+    if after, err := os.Stat(failed); err != nil || !after.ModTime().Equal(before.ModTime()) {
+        t.Errorf("failed file was modified: %v", err)
+    }
+    if _, err := os.Stat(f.video); !os.IsNotExist(err) {
+        t.Errorf("video still in watch folder: %v", err)
+    }
+
+    time.Sleep(200 * time.Millisecond)
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times after the move, want 3", inits)
+    }
+}
+
+func TestWatcherPostponesWithoutUsingRetries(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`) // maxRetries 1
+    f.server.setMetadataDown(true)
+
+    startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+
+    waitFor(t, "three postponed attempts", func() bool {
+        fetches, _, _ := f.server.stats()
+        return fetches >= 3
+    })
+    if entries, _ := os.ReadDir(f.failedDir); len(entries) != 0 {
+        t.Errorf("failed folder has %d entries", len(entries))
+    }
+
+    f.server.setMetadataDown(false)
+    waitFor(t, "file moved to done folder", func() bool {
+        _, err := os.Stat(filepath.Join(f.donePath, "clip.mp4"))
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 1 {
+        t.Errorf("upload started %d times, want 1", inits)
+    }
 }
