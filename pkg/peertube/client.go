@@ -1,15 +1,10 @@
 package peertube
 
 import (
-    "bytes"
     "encoding/json"
     "fmt"
     "io"
-    "mime/multipart"
     "net/http"
-    "os"
-    "path/filepath"
-    "strconv"
     "strings"
     "time"
 )
@@ -19,7 +14,9 @@ type Client struct {
     username   string
     password   string
     token      string
+    chunkSize  int64
     httpClient *http.Client
+    sleep      func(time.Duration) // waits between upload retries; replaced in tests
 }
 
 type authResponse struct {
@@ -75,8 +72,9 @@ func NewClient(baseURL, username, password string) *Client {
         username: username,
         password: password,
         httpClient: &http.Client{
-            Timeout: 30 * time.Minute, // Long timeout for large uploads
+            Timeout: 5 * time.Minute, // Per request; uploads are split into chunks
         },
+        sleep: time.Sleep,
     }
 }
 
@@ -164,97 +162,6 @@ func (c *Client) GetUserChannel() (int, error) {
     }
 
     return user.VideoChannels[0].ID, nil
-}
-
-func (c *Client) Upload(videoPath string, attrs VideoAttributes) (*uploadResponse, error) {
-    if c.token == "" {
-        if err := c.Authenticate(); err != nil {
-            return nil, fmt.Errorf("authentication required: %w", err)
-        }
-    }
-
-    file, err := os.Open(videoPath)
-    if err != nil {
-        return nil, fmt.Errorf("opening video file: %w", err)
-    }
-    defer file.Close()
-
-    body := &bytes.Buffer{}
-    writer := multipart.NewWriter(body)
-
-    // Add video file
-    part, err := writer.CreateFormFile("videofile", filepath.Base(videoPath))
-    if err != nil {
-        return nil, fmt.Errorf("creating form file: %w", err)
-    }
-
-    if _, err := io.Copy(part, file); err != nil {
-        return nil, fmt.Errorf("copying file data: %w", err)
-    }
-
-    // Add metadata fields
-    fields := map[string]string{
-        "channelId":       strconv.Itoa(attrs.ChannelID),
-        "name":            attrs.Name,
-        "category":        strconv.Itoa(attrs.Category),
-        "licence":         strconv.Itoa(attrs.Licence),
-        "language":        attrs.Language,
-        "privacy":         strconv.Itoa(attrs.Privacy),
-        "downloadEnabled": strconv.FormatBool(attrs.DownloadEnabled),
-        "waitTranscoding": strconv.FormatBool(attrs.WaitTranscoding),
-        "nsfw":            strconv.FormatBool(attrs.NSFW),
-    }
-
-    if attrs.Description != "" {
-        fields["description"] = attrs.Description
-    }
-
-    if !attrs.CommentsEnabled {
-        fields["commentsPolicy"] = "2" // DISABLED = 2
-    }
-
-    for key, val := range fields {
-        if err := writer.WriteField(key, val); err != nil {
-            return nil, fmt.Errorf("writing field %s: %w", key, err)
-        }
-    }
-
-    // Add tags
-    for _, tag := range attrs.Tags {
-        if err := writer.WriteField("tags[]", tag); err != nil {
-            return nil, fmt.Errorf("writing tag: %w", err)
-        }
-    }
-
-    if err := writer.Close(); err != nil {
-        return nil, fmt.Errorf("closing multipart writer: %w", err)
-    }
-
-    req, err := http.NewRequest("POST", c.baseURL+"/api/v1/videos/upload", body)
-    if err != nil {
-        return nil, fmt.Errorf("creating upload request: %w", err)
-    }
-
-    req.Header.Set("Authorization", "Bearer "+c.token)
-    req.Header.Set("Content-Type", writer.FormDataContentType())
-
-    resp, err := c.httpClient.Do(req)
-    if err != nil {
-        return nil, fmt.Errorf("upload request: %w", err)
-    }
-    defer resp.Body.Close()
-
-    if resp.StatusCode != http.StatusOK {
-        body, _ := io.ReadAll(resp.Body)
-        return nil, fmt.Errorf("upload failed: %s - %s", resp.Status, string(body))
-    }
-
-    var result uploadResponse
-    if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-        return nil, fmt.Errorf("decoding upload response: %w", err)
-    }
-
-    return &result, nil
 }
 
 func (c *Client) FetchMetadata() (*Metadata, error) {

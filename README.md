@@ -17,7 +17,8 @@ Automatic video uploader for PeerTube. Monitors a folder for new video files and
 ## Requirements
 
 - Go 1.21 or later (for building)
-- PeerTube instance with valid credentials
+- PeerTube 3.2 or later with valid credentials (uploads use the resumable upload API, added in v3.2.0); 3.4 or later recommended, as v3.4.0 fixed resumable-upload bugs such as a silent 500 after upload
+- If PeerTube is behind nginx, the `upload-resumable` location block from PeerTube's sample nginx config must be present (its pattern changed in v6.0)
 
 ## Installation
 
@@ -107,6 +108,7 @@ go build -o peertube-monitor.exe ./cmd/monitor
     "url": "https://your-peertube-instance.com",
     "username": "",
     "password": "",
+    "chunkSizeMB": 10,
     "defaults": {
       "category": "Sports",
       "licence": "Public Domain Dedication",
@@ -141,6 +143,7 @@ go build -o peertube-monitor.exe ./cmd/monitor
 - **url** – Your PeerTube instance URL (can use `PEERTUBE_URL` env var)
 - **username** – Your PeerTube username (can use `PEERTUBE_USERNAME` env var)
 - **password** – Your PeerTube password (can use `PEERTUBE_PASSWORD` env var)
+- **chunkSizeMB** – Optional. Videos are uploaded with PeerTube's resumable upload API in chunks of this many MB (default 10). Each chunk must finish within 5 minutes, so lower it on slow links; a failed chunk is retried up to 3 times from where the server left off, waiting as long as the server asks (Retry-After, max 10 minutes) when it is busy
 - **defaults.category** – Default video category (string name or number ID, e.g., `"Sports"` or `5`)
 - **defaults.licence** – Default license (string name or number ID, e.g., `"Public Domain Dedication"` or `7`)
 - **defaults.language** – Language code (e.g., "da", "en")

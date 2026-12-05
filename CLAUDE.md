@@ -84,8 +84,8 @@ The application follows a clean architecture with three main packages:
 ### pkg/peertube
 - `Client` handles PeerTube API interactions
 - OAuth authentication flow (gets client credentials, then access token)
-- Video upload via multipart form data
-- 30-minute HTTP timeout for large uploads
+- Video upload via the resumable upload API (`upload.go`): chunks streamed from disk, failed chunks retried from the server-reported offset, session deleted on give-up
+- 5-minute HTTP timeout per request (one chunk)
 
 ### pkg/watcher
 - `Watcher` uses fsnotify to monitor a directory for video files
