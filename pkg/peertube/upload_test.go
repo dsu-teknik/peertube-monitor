@@ -34,6 +34,8 @@ type fakePeerTube struct {
     failChunk func(n int, body []byte) (status int, keep int)
     // retryAfter, if set, is sent as the Retry-After header of simulated failures.
     retryAfter string
+    // checkInitToken makes the init POST answer 401 unless it carries the fresh token.
+    checkInitToken bool
 
     // waits records the client's sleeps; only touched by the client goroutine.
     waits []time.Duration
@@ -46,6 +48,8 @@ type fakePeerTube struct {
     chunkPuts     int
     contentRanges []string
     tokens        []string
+    initTokens    []string
+    tokenRequests int
     deleted       bool
 }
 
@@ -57,8 +61,14 @@ func (f *fakePeerTube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     case r.Method == http.MethodGet && r.URL.Path == "/api/v1/oauth-clients/local":
         fmt.Fprint(w, `{"client_id":"id","client_secret":"secret"}`)
     case r.Method == http.MethodPost && r.URL.Path == "/api/v1/users/token":
+        f.tokenRequests++
         fmt.Fprint(w, `{"access_token":"fresh-token"}`)
     case r.Method == http.MethodPost && r.URL.Path == uploadPath:
+        f.initTokens = append(f.initTokens, r.Header.Get("Authorization"))
+        if f.checkInitToken && r.Header.Get("Authorization") != "Bearer fresh-token" {
+            http.Error(w, "unauthorized", http.StatusUnauthorized)
+            return
+        }
         f.initHeaders = r.Header.Clone()
         if err := json.NewDecoder(r.Body).Decode(&f.initBody); err != nil {
             f.t.Errorf("init body is not JSON: %v", err)
@@ -456,6 +466,33 @@ func TestUploadReauthenticatesOnUnauthorized(t *testing.T) {
     }
     if fake.tokens[0] != "Bearer expired-token" || c.token != "fresh-token" {
         t.Errorf("expected a 401 with the old token followed by re-authentication, tokens: %v", fake.tokens)
+    }
+}
+
+func TestUploadReauthenticatesOnUnauthorizedInit(t *testing.T) {
+    fake := &fakePeerTube{checkInitToken: true}
+    c := newTestClient(t, fake, 64*1024)
+    path, data := writeTestVideo(t, 100*1024)
+    c.token = "expired-token"
+
+    if _, err := c.Upload(path, testAttrs()); err != nil {
+        t.Fatalf("Upload: %v", err)
+    }
+    if !bytes.Equal(fake.received, data) {
+        t.Errorf("file not uploaded after re-authentication")
+    }
+    if fake.tokenRequests != 1 {
+        t.Errorf("authenticated %d times, want 1", fake.tokenRequests)
+    }
+    want := []string{"Bearer expired-token", "Bearer fresh-token"}
+    if strings.Join(fake.initTokens, "|") != strings.Join(want, "|") {
+        t.Errorf("init tokens = %q, want %q", fake.initTokens, want)
+    }
+    for _, tok := range fake.tokens {
+        if tok != "Bearer fresh-token" {
+            t.Errorf("chunk sent with stale token: %v", fake.tokens)
+            break
+        }
     }
 }
 
