@@ -1,21 +1,40 @@
 package watcher
 
 import (
+    "context"
+    "errors"
     "fmt"
     "log"
     "os"
     "path/filepath"
     "strings"
+    "sync"
+    "time"
 
     "github.com/dsu-teknik/peertube-monitor/pkg/config"
     "github.com/dsu-teknik/peertube-monitor/pkg/peertube"
 )
+
+// ErrMetadataUnavailable wraps a failure to fetch the server's categories,
+// licences and privacy levels (network or server error).
+var ErrMetadataUnavailable = errors.New("video metadata unavailable")
+
+// lazyMetadataTimeout bounds a metadata fetch before an upload, so a hanging
+// server cannot hold metadataMu (and every waiting upload) for long.
+const lazyMetadataTimeout = 60 * time.Second
 
 type UploadHandler struct {
     client     *peertube.Client
     config     *config.Config
     logger     *log.Logger
     retryCount map[string]int
+
+    metadataTimeout time.Duration // limit for a metadata fetch before an upload
+
+    // metadataMu guards metadataResolved and the resolved Category, Licence
+    // and Privacy in config, and serialises metadata fetches.
+    metadataMu       sync.Mutex
+    metadataResolved bool
 }
 
 func NewUploadHandler(client *peertube.Client, cfg *config.Config, logger *log.Logger) *UploadHandler {
@@ -24,10 +43,77 @@ func NewUploadHandler(client *peertube.Client, cfg *config.Config, logger *log.L
         config:     cfg,
         logger:     logger,
         retryCount: make(map[string]int),
+
+        metadataTimeout: lazyMetadataTimeout,
     }
 }
 
+// ResolveMetadata fetches the server's categories, licences and privacy levels
+// and resolves the configured video defaults against them. After the first
+// success the result is kept and further calls return (nil, nil) without a fetch.
+// A fetch failure, including ctx expiring, wraps ErrMetadataUnavailable; any
+// other error means a configured value matches no option on the server.
+func (h *UploadHandler) ResolveMetadata(ctx context.Context) (*peertube.Metadata, error) {
+    h.metadataMu.Lock()
+    defer h.metadataMu.Unlock()
+
+    if h.metadataResolved {
+        return nil, nil
+    }
+
+    metadata, err := h.client.WithContext(ctx).FetchMetadata()
+    if err != nil {
+        return nil, fmt.Errorf("%w: %w", ErrMetadataUnavailable, err)
+    }
+
+    if err := h.config.ResolveMetadata(metadata.Categories, metadata.Licences, metadata.Privacies); err != nil {
+        return metadata, fmt.Errorf("invalid video defaults in config: %w", err)
+    }
+
+    defaults := h.config.PeerTube.Defaults
+    h.logger.Printf("Video defaults: category=%s, licence=%s, privacy=%s",
+        describeOption(metadata.Categories, defaults.Category),
+        describeOption(metadata.Licences, defaults.Licence),
+        describeOption(metadata.Privacies, defaults.Privacy))
+
+    h.metadataResolved = true
+    return metadata, nil
+}
+
+func describeOption(options map[string]string, id int) string {
+    if id == 0 {
+        return "(not set)"
+    }
+    return fmt.Sprintf("%q", options[fmt.Sprintf("%d", id)])
+}
+
+// resolvedDefaults returns the resolved category, licence and privacy,
+// resolving them first if that has not succeeded yet.
+func (h *UploadHandler) resolvedDefaults() (category, licence, privacy int, err error) {
+    ctx, cancel := context.WithTimeout(context.Background(), h.metadataTimeout)
+    defer cancel()
+    if _, err := h.ResolveMetadata(ctx); err != nil {
+        return 0, 0, 0, err
+    }
+
+    h.metadataMu.Lock()
+    defer h.metadataMu.Unlock()
+    defaults := h.config.PeerTube.Defaults
+    return defaults.Category, defaults.Licence, defaults.Privacy, nil
+}
+
 func (h *UploadHandler) HandleFile(path string) error {
+    // Never upload with unresolved metadata. The file stays where it is and
+    // does not use up its upload retries; the watcher offers it again later.
+    category, licence, privacy, err := h.resolvedDefaults()
+    if err != nil {
+        if !errors.Is(err, ErrMetadataUnavailable) {
+            h.logger.Printf("ERROR: %v", err)
+            h.logger.Printf("No files will be uploaded until this is fixed; restart the service after editing the config")
+        }
+        return fmt.Errorf("%w: %w", ErrRetryLater, err)
+    }
+
     h.logger.Printf("Starting upload: %s", path)
 
     // Extract video name from filename (without extension)
@@ -49,10 +135,10 @@ func (h *UploadHandler) HandleFile(path string) error {
     attrs := peertube.VideoAttributes{
         ChannelID:       channelID,
         Name:            videoName,
-        Category:        h.config.PeerTube.Defaults.Category,
-        Licence:         h.config.PeerTube.Defaults.Licence,
+        Category:        category,
+        Licence:         licence,
         Language:        h.config.PeerTube.Defaults.Language,
-        Privacy:         h.config.PeerTube.Defaults.Privacy,
+        Privacy:         privacy,
         Description:     h.config.PeerTube.Defaults.Description,
         Tags:            h.config.PeerTube.Defaults.Tags,
         DownloadEnabled: h.config.PeerTube.Defaults.DownloadEnabled,

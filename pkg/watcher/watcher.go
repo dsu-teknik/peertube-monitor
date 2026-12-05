@@ -1,6 +1,7 @@
 package watcher
 
 import (
+    "errors"
     "fmt"
     "log"
     "os"
@@ -15,10 +16,17 @@ type FileHandler interface {
     HandleFile(path string) error
 }
 
+// ErrRetryLater is returned (wrapped) by a FileHandler that did not process a
+// file for a temporary reason. The watcher offers the file again after retryLaterDelay.
+var ErrRetryLater = errors.New("upload postponed")
+
+const retryLaterDelay = 30 * time.Second
+
 type Watcher struct {
     watchPath       string
     extensions      []string
     settleTime      time.Duration
+    retryDelay      time.Duration
     handler         FileHandler
     fsWatcher       *fsnotify.Watcher
     pendingFiles    map[string]*fileState
@@ -42,6 +50,7 @@ func New(watchPath string, extensions []string, settleTime int, handler FileHand
         watchPath:    watchPath,
         extensions:   extensions,
         settleTime:   time.Duration(settleTime) * time.Second,
+        retryDelay:   retryLaterDelay,
         handler:      handler,
         fsWatcher:    fsWatcher,
         pendingFiles: make(map[string]*fileState),
@@ -163,8 +172,33 @@ func (w *Watcher) processFile(path string) {
     w.logger.Printf("Processing file: %s", path)
 
     if err := w.handler.HandleFile(path); err != nil {
+        if errors.Is(err, ErrRetryLater) {
+            w.logger.Printf("Not processing %s yet: %v. Trying again in %s", path, err, w.retryDelay)
+            w.scheduleRetry(path)
+            return
+        }
         w.logger.Printf("Error handling file %s: %v", path, err)
     }
+}
+
+// scheduleRetry offers the file to the handler again after retryDelay,
+// unless it changes, is removed or is already scheduled in the meantime.
+func (w *Watcher) scheduleRetry(path string) {
+    if _, exists := w.pendingFiles[path]; exists {
+        return
+    }
+
+    info, err := os.Stat(path)
+    if err != nil {
+        w.logger.Printf("Error stating file %s: %v", path, err)
+        return
+    }
+
+    state := &fileState{path: path, lastModified: info.ModTime(), size: info.Size()}
+    w.pendingFiles[path] = state
+    state.timer = time.AfterFunc(w.retryDelay, func() {
+        w.processFile(path)
+    })
 }
 
 func (w *Watcher) scanExisting() error {

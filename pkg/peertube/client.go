@@ -1,13 +1,19 @@
 package peertube
 
 import (
+    "context"
     "encoding/json"
+    "errors"
     "fmt"
     "io"
     "net/http"
     "strings"
     "time"
 )
+
+// ErrAuthRejected is returned (wrapped) by Authenticate when the server
+// rejects the login, as opposed to being unreachable.
+var ErrAuthRejected = errors.New("authentication failed")
 
 type Client struct {
     baseURL    string
@@ -54,10 +60,10 @@ type Metadata struct {
 type VideoAttributes struct {
     ChannelID       int
     Name            string
-    Category        int
-    Licence         int
+    Category        int // 0 = not set (omitted from the upload)
+    Licence         int // 0 = not set (omitted from the upload)
     Language        string
-    Privacy         int
+    Privacy         int // 0 = not set (omitted; PeerTube defaults to private)
     Description     string
     Tags            []string
     DownloadEnabled bool
@@ -76,6 +82,37 @@ func NewClient(baseURL, username, password string) *Client {
         },
         sleep: time.Sleep,
     }
+}
+
+// WithContext returns a client for the same server and credentials whose
+// requests are all bound to ctx, so its deadline limits their total time.
+// The returned client starts unauthenticated; its token is not shared with c.
+func (c *Client) WithContext(ctx context.Context) *Client {
+    base := c.httpClient.Transport
+    if base == nil {
+        base = http.DefaultTransport
+    }
+    return &Client{
+        baseURL:   c.baseURL,
+        username:  c.username,
+        password:  c.password,
+        chunkSize: c.chunkSize,
+        httpClient: &http.Client{
+            Timeout:   c.httpClient.Timeout,
+            Transport: contextTransport{ctx: ctx, base: base},
+        },
+        sleep: c.sleep,
+    }
+}
+
+// contextTransport sends every request with its context replaced by ctx.
+type contextTransport struct {
+    ctx  context.Context
+    base http.RoundTripper
+}
+
+func (t contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+    return t.base.RoundTrip(req.WithContext(t.ctx))
 }
 
 func (c *Client) Authenticate() error {
@@ -115,7 +152,7 @@ func (c *Client) Authenticate() error {
 
     if resp.StatusCode != http.StatusOK {
         body, _ := io.ReadAll(resp.Body)
-        return fmt.Errorf("authentication failed: %s - %s", resp.Status, string(body))
+        return fmt.Errorf("%w: %s - %s", ErrAuthRejected, resp.Status, string(body))
     }
 
     var auth authResponse
