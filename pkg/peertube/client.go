@@ -54,10 +54,10 @@ type Metadata struct {
 type VideoAttributes struct {
     ChannelID       int
     Name            string
-    Category        int
-    Licence         int
+    Category        int // 0 = not set (omitted from the upload)
+    Licence         int // 0 = not set (omitted from the upload)
     Language        string
-    Privacy         int
+    Privacy         int // 0 = not set (omitted; PeerTube defaults to private)
     Description     string
     Tags            []string
     DownloadEnabled bool

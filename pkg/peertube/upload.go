@@ -232,13 +232,21 @@ func resumableInitBody(filename string, attrs VideoAttributes) map[string]interf
         "channelId":       attrs.ChannelID,
         "name":            attrs.Name,
         "filename":        filename,
-        "category":        attrs.Category,
-        "licence":         attrs.Licence,
         "language":        attrs.Language,
-        "privacy":         attrs.Privacy,
         "downloadEnabled": attrs.DownloadEnabled,
         "waitTranscoding": attrs.WaitTranscoding,
         "nsfw":            attrs.NSFW,
+    }
+
+    // 0 means not set; omitting the field lets the server apply its default
+    if attrs.Category > 0 {
+        fields["category"] = attrs.Category
+    }
+    if attrs.Licence > 0 {
+        fields["licence"] = attrs.Licence
+    }
+    if attrs.Privacy > 0 {
+        fields["privacy"] = attrs.Privacy
     }
 
     if attrs.Description != "" {

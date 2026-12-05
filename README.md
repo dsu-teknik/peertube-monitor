@@ -152,7 +152,7 @@ go build -o peertube-monitor.exe ./cmd/monitor
 - **defaults.downloadEnabled** – Allow video downloads
 - **defaults.commentsEnabled** – Enable comments
 
-**Note:** The application fetches available categories, licences, and privacy levels from your PeerTube instance at startup. You can use either human-readable names (case-insensitive) or numeric IDs. If you provide an invalid value, the error message will list all available options.
+**Note:** The application fetches available categories, licences, and privacy levels from your PeerTube instance at startup. You can use either human-readable names (case-insensitive) or numeric IDs. If you provide an invalid value, the service stops with an error listing all available options. If the server cannot be reached at startup, videos wait in the watch folder (checked again every 30 seconds) until the values can be resolved; nothing is uploaded with unresolved values. Category, licence and privacy may be left out, in which case PeerTube's defaults apply (privacy defaults to Private).
 
 #### Watcher Settings
 - **watchPath** – Folder to monitor for new videos

@@ -1,6 +1,7 @@
 package main
 
 import (
+    "errors"
     "flag"
     "fmt"
     "log"
@@ -56,6 +57,9 @@ func main() {
     )
     client.SetChunkSize(int64(cfg.PeerTube.ChunkSizeMB) * 1024 * 1024)
 
+    // Create upload handler
+    handler := watcher.NewUploadHandler(client, cfg, logger)
+
     // Validate credentials are configured
     if cfg.PeerTube.URL == "" || cfg.PeerTube.Username == "" || cfg.PeerTube.Password == "" {
         logger.Printf("WARNING: PeerTube credentials not configured!")
@@ -69,45 +73,35 @@ func main() {
             logger.Printf("Service will start but uploads will fail until credentials are fixed")
         } else {
             logger.Printf("Authentication successful")
+        }
 
-            // Fetch metadata from PeerTube
-            logger.Printf("Fetching video metadata from PeerTube server...")
-            metadata, err := client.FetchMetadata()
-            if err != nil {
-                logger.Printf("WARNING: Failed to fetch metadata: %v", err)
-                logger.Printf("Will use default values from config")
-            } else {
-                logger.Printf("Available categories: %d options", len(metadata.Categories))
-                if *verbose {
-                    logSortedMetadata(logger, metadata.Categories)
-                }
+        // Resolve video defaults now so a misconfiguration is reported at startup.
+        // If the server is unreachable, uploads wait until it can be resolved.
+        logger.Printf("Fetching video metadata from PeerTube server...")
+        metadata, err := handler.ResolveMetadata()
+        if metadata != nil {
+            logger.Printf("Available categories: %d options", len(metadata.Categories))
+            if *verbose {
+                logSortedMetadata(logger, metadata.Categories)
+            }
 
-                logger.Printf("Available licences: %d options", len(metadata.Licences))
-                if *verbose {
-                    logSortedMetadata(logger, metadata.Licences)
-                }
+            logger.Printf("Available licences: %d options", len(metadata.Licences))
+            if *verbose {
+                logSortedMetadata(logger, metadata.Licences)
+            }
 
-                logger.Printf("Available privacy levels: %d options", len(metadata.Privacies))
-                if *verbose {
-                    logSortedMetadata(logger, metadata.Privacies)
-                }
-
-                // Resolve metadata in config
-                if err := cfg.ResolveMetadata(metadata.Categories, metadata.Licences, metadata.Privacies); err != nil {
-                    logger.Printf("WARNING: Invalid configuration: %v", err)
-                    logger.Printf("Will use raw values from config")
-                } else {
-                    logger.Printf("Video defaults: category=%q, licence=%q, privacy=%q",
-                        metadata.Categories[fmt.Sprintf("%d", cfg.PeerTube.Defaults.Category)],
-                        metadata.Licences[fmt.Sprintf("%d", cfg.PeerTube.Defaults.Licence)],
-                        metadata.Privacies[fmt.Sprintf("%d", cfg.PeerTube.Defaults.Privacy)])
-                }
+            logger.Printf("Available privacy levels: %d options", len(metadata.Privacies))
+            if *verbose {
+                logSortedMetadata(logger, metadata.Privacies)
             }
         }
+        if errors.Is(err, watcher.ErrMetadataUnavailable) {
+            logger.Printf("WARNING: %v", err)
+            logger.Printf("Uploads will wait until the video metadata can be fetched")
+        } else if err != nil {
+            logger.Fatalf("FATAL: %v", err)
+        }
     }
-
-    // Create upload handler
-    handler := watcher.NewUploadHandler(client, cfg, logger)
 
     // Create and start watcher
     w, err := watcher.New(
