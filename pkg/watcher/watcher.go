@@ -17,6 +17,12 @@ type FileHandler interface {
     HandleFile(path string) error
 }
 
+// Forgetter is optionally implemented by a FileHandler that keeps per-file
+// state; the watcher calls Forget when it stops tracking a file.
+type Forgetter interface {
+    Forget(path string)
+}
+
 // ErrRetryLater is returned (wrapped) by a FileHandler that did not process a
 // file for a temporary reason. The watcher offers the file again after
 // retryLaterDelay; this does not count as a failed upload.
@@ -205,6 +211,13 @@ func (w *Watcher) dropLocked(state *fileState) {
     if w.pendingFiles[state.path] == state {
         delete(w.pendingFiles, state.path)
     }
+    w.forgetInHandler(state.path)
+}
+
+func (w *Watcher) forgetInHandler(path string) {
+    if forgetter, ok := w.handler.(Forgetter); ok {
+        forgetter.Forget(path)
+    }
 }
 
 func (w *Watcher) removeFromQueueLocked(state *fileState) {
@@ -377,6 +390,8 @@ func (w *Watcher) finish(state *fileState, err error) {
         // Stopped, or the file left the watch folder during the upload
         if err != nil && !w.stopped {
             w.logger.Printf("Error handling file %s: %v", state.path, err)
+            // The handler may have counted this attempt after the file was dropped
+            w.forgetInHandler(state.path)
         }
         return
     }

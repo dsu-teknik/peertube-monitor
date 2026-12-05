@@ -95,6 +95,16 @@ func pendingCount(w *Watcher) int {
     return len(w.pendingFiles)
 }
 
+// statusOf returns the tracked status of path, or -1 if it is not tracked.
+func (w *Watcher) statusOf(path string) fileStatus {
+    w.mu.Lock()
+    defer w.mu.Unlock()
+    if state, ok := w.pendingFiles[path]; ok {
+        return state.status
+    }
+    return -1
+}
+
 // recordingHandler records calls and the highest number of concurrent calls.
 type recordingHandler struct {
     duration time.Duration

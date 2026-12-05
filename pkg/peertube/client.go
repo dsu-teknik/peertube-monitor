@@ -16,6 +16,9 @@ import (
 // rejects the login, as opposed to being unreachable.
 var ErrAuthRejected = errors.New("authentication failed")
 
+// ErrNoVideoChannel is returned by GetUserChannel when the user has no channel.
+var ErrNoVideoChannel = errors.New("user has no video channels")
+
 type Client struct {
     baseURL    string
     username   string
@@ -240,7 +243,7 @@ func (c *Client) GetUserChannel() (int, error) {
     }
 
     if len(user.VideoChannels) == 0 {
-        return 0, fmt.Errorf("user has no video channels")
+        return 0, ErrNoVideoChannel
     }
 
     return user.VideoChannels[0].ID, nil

@@ -1,6 +1,7 @@
 package watcher
 
 import (
+    "bytes"
     "context"
     "encoding/json"
     "errors"
@@ -26,6 +27,7 @@ type fakeServer struct {
     mu              sync.Mutex
     metadataDown    bool
     uploadDown      bool
+    userResponse    string // body of /api/v1/users/me; "" = 503
     categoryFetches int
     uploadInits     int
     initBody        map[string]interface{}
@@ -35,6 +37,12 @@ func (f *fakeServer) setMetadataDown(down bool) {
     f.mu.Lock()
     defer f.mu.Unlock()
     f.metadataDown = down
+}
+
+func (f *fakeServer) setUserResponse(body string) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.userResponse = body
 }
 
 func (f *fakeServer) setUploadDown(down bool) {
@@ -77,6 +85,12 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
         fmt.Fprint(w, `{"client_id":"id","client_secret":"secret"}`)
     case r.URL.Path == "/api/v1/users/token":
         fmt.Fprint(w, `{"access_token":"token"}`)
+    case r.URL.Path == "/api/v1/users/me":
+        if f.userResponse == "" {
+            http.Error(w, "unavailable", http.StatusServiceUnavailable)
+            return
+        }
+        fmt.Fprint(w, f.userResponse)
     case r.URL.Path == "/api/v1/videos/upload-resumable" && r.Method == http.MethodPost:
         f.uploadInits++
         if f.uploadDown {
@@ -352,5 +366,70 @@ func TestWatcherPostponesWithoutUsingRetries(t *testing.T) {
     })
     if _, inits, _ := f.server.stats(); inits != 1 {
         t.Errorf("upload started %d times, want 1", inits)
+    }
+}
+
+func TestHandleFileWaitsForUserChannel(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    var logs bytes.Buffer
+    f.handler.logger = log.New(&logs, "", 0)
+
+    // Server error: postponed, no upload, retries untouched
+    f.assertNotUploaded(t, f.handler.HandleFile(f.video))
+    if strings.Contains(logs.String(), "ERROR") {
+        t.Errorf("unreachable channel lookup logged as a config error:\n%s", logs.String())
+    }
+
+    // No channel: a config problem, reported, file still postponed
+    f.server.setUserResponse(`{"videoChannels":[]}`)
+    err := f.handler.HandleFile(f.video)
+    if !errors.Is(err, peertube.ErrNoVideoChannel) {
+        t.Errorf("HandleFile error = %v, want ErrNoVideoChannel", err)
+    }
+    f.assertNotUploaded(t, err)
+    if !strings.Contains(logs.String(), "ERROR: no channelId") {
+        t.Errorf("missing channel not reported as an error:\n%s", logs.String())
+    }
+
+    f.server.setUserResponse(`{"videoChannels":[{"id":7}]}`)
+    if err := f.handler.HandleFile(f.video); err != nil {
+        t.Fatalf("HandleFile once the user has a channel: %v", err)
+    }
+    if _, _, initBody := f.server.stats(); initBody["channelId"] != float64(7) {
+        t.Errorf("uploaded channelId = %v, want 7", initBody["channelId"])
+    }
+}
+
+func TestRemovedFileDoesNotPassRetriesToNewFileWithSameName(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.Watcher.MaxRetries = 2
+    f.server.setUploadDown(true)
+
+    w := startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+    w.mu.Lock()
+    w.uploadRetryDelay = time.Hour // the first file waits after its failure
+    w.mu.Unlock()
+
+    waitFor(t, "first attempt", func() bool {
+        _, inits, _ := f.server.stats()
+        return inits == 1 && pendingCount(w) == 1 && w.statusOf(f.video) == statusWaiting
+    })
+    if err := os.Remove(f.video); err != nil {
+        t.Fatal(err)
+    }
+    waitFor(t, "removed file dropped", func() bool { return pendingCount(w) == 0 })
+
+    w.mu.Lock()
+    w.uploadRetryDelay = 50 * time.Millisecond
+    w.mu.Unlock()
+    writeFile(t, f.video, "another video")
+
+    waitFor(t, "new file moved to failed folder", func() bool {
+        _, err := os.Stat(filepath.Join(f.failedDir, "clip.mp4"))
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times, want 1 + 2 (full maxRetries for the new file)", inits)
     }
 }

@@ -128,7 +128,12 @@ func (h *UploadHandler) HandleFile(path string) error {
         var err error
         channelID, err = h.client.GetUserChannel()
         if err != nil {
-            return fmt.Errorf("getting user channel: %w", err)
+            // Like unresolved metadata: the file stays and keeps its upload retries
+            if errors.Is(err, peertube.ErrNoVideoChannel) {
+                h.logger.Printf("ERROR: no channelId in config and the PeerTube user has no video channel")
+                h.logger.Printf("No files will be uploaded until this is fixed")
+            }
+            return fmt.Errorf("%w: getting user channel: %w", ErrRetryLater, err)
         }
         h.logger.Printf("Using default channel ID: %d", channelID)
     }
@@ -190,6 +195,12 @@ func (h *UploadHandler) handleSuccess(path string) error {
 
     h.clearRetryCount(path)
     return nil
+}
+
+// Forget clears the upload attempts counted for path. The watcher calls it
+// when it stops tracking the file, so a new file with the same name starts afresh.
+func (h *UploadHandler) Forget(path string) {
+    h.clearRetryCount(path)
 }
 
 func (h *UploadHandler) clearRetryCount(path string) {
