@@ -81,7 +81,11 @@ func main() {
         logger.Printf("Authenticating with PeerTube server: %s", cfg.PeerTube.URL)
         if err := client.WithContext(ctx).Authenticate(); err != nil {
             logger.Printf("WARNING: Authentication failed: %v", err)
-            logger.Printf("Service will start but uploads will fail until credentials are fixed")
+            if errors.Is(err, peertube.ErrAuthRejected) {
+                logger.Printf("Service will start but uploads will fail until credentials are fixed")
+            } else {
+                logger.Printf("PeerTube server unreachable; service will start and uploads will wait for it")
+            }
         } else {
             logger.Printf("Authentication successful")
         }

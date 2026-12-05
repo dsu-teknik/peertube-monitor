@@ -55,7 +55,7 @@ func TestResolveMetadataRejectsUnknownValues(t *testing.T) {
     }{
         {"unknown name", `{"category":"Sport","privacy":"Public"}`, []string{"category", `"Sport"`, `5="Sports"`}},
         {"unknown ID", `{"licence":99,"privacy":"Public"}`, []string{"licence", "99", `7="Public Domain Dedication"`}},
-        {"wrong type", `{"privacy":true}`, []string{"privacy", "must be string or integer"}},
+        {"wrong type", `{"privacy":true}`, []string{"privacy", "must be string or integer", `Available options: [3="Private", 1="Public", 2="Unlisted"]`}},
     }
     for _, tt := range tests {
         t.Run(tt.name, func(t *testing.T) {

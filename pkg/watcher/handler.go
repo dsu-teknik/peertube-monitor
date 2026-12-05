@@ -9,6 +9,7 @@ import (
     "path/filepath"
     "strings"
     "sync"
+    "time"
 
     "github.com/dsu-teknik/peertube-monitor/pkg/config"
     "github.com/dsu-teknik/peertube-monitor/pkg/peertube"
@@ -18,11 +19,17 @@ import (
 // licences and privacy levels (network or server error).
 var ErrMetadataUnavailable = errors.New("video metadata unavailable")
 
+// lazyMetadataTimeout bounds a metadata fetch before an upload, so a hanging
+// server cannot hold metadataMu (and every waiting upload) for long.
+const lazyMetadataTimeout = 60 * time.Second
+
 type UploadHandler struct {
     client     *peertube.Client
     config     *config.Config
     logger     *log.Logger
     retryCount map[string]int
+
+    metadataTimeout time.Duration // limit for a metadata fetch before an upload
 
     // metadataMu guards metadataResolved and the resolved Category, Licence
     // and Privacy in config, and serialises metadata fetches.
@@ -36,6 +43,8 @@ func NewUploadHandler(client *peertube.Client, cfg *config.Config, logger *log.L
         config:     cfg,
         logger:     logger,
         retryCount: make(map[string]int),
+
+        metadataTimeout: lazyMetadataTimeout,
     }
 }
 
@@ -81,7 +90,9 @@ func describeOption(options map[string]string, id int) string {
 // resolvedDefaults returns the resolved category, licence and privacy,
 // resolving them first if that has not succeeded yet.
 func (h *UploadHandler) resolvedDefaults() (category, licence, privacy int, err error) {
-    if _, err := h.ResolveMetadata(context.Background()); err != nil {
+    ctx, cancel := context.WithTimeout(context.Background(), h.metadataTimeout)
+    defer cancel()
+    if _, err := h.ResolveMetadata(ctx); err != nil {
         return 0, 0, 0, err
     }
 

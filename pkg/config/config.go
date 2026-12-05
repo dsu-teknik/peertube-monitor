@@ -179,7 +179,7 @@ func resolveField(fieldName string, raw json.RawMessage, mapping map[string]stri
     // Try parsing as string
     var strVal string
     if err := json.Unmarshal(raw, &strVal); err != nil {
-        return 0, fmt.Errorf("%s: invalid value format (must be string or integer)", fieldName)
+        return 0, fmt.Errorf("%s: invalid value format (must be string or integer). Available options: %s", fieldName, formatMapping(mapping))
     }
 
     // Look up the string in the mapping (case-insensitive)

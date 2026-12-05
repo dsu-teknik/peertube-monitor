@@ -3,12 +3,17 @@ package peertube
 import (
     "context"
     "encoding/json"
+    "errors"
     "fmt"
     "io"
     "net/http"
     "strings"
     "time"
 )
+
+// ErrAuthRejected is returned (wrapped) by Authenticate when the server
+// rejects the login, as opposed to being unreachable.
+var ErrAuthRejected = errors.New("authentication failed")
 
 type Client struct {
     baseURL    string
@@ -147,7 +152,7 @@ func (c *Client) Authenticate() error {
 
     if resp.StatusCode != http.StatusOK {
         body, _ := io.ReadAll(resp.Body)
-        return fmt.Errorf("authentication failed: %s - %s", resp.Status, string(body))
+        return fmt.Errorf("%w: %s - %s", ErrAuthRejected, resp.Status, string(body))
     }
 
     var auth authResponse

@@ -264,3 +264,23 @@ func TestResolveMetadataGivesUpWhenContextExpires(t *testing.T) {
         t.Errorf("category = %d, want 5", cfg.PeerTube.Defaults.Category)
     }
 }
+
+func TestHandleFileBoundsMetadataFetch(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        <-r.Context().Done() // never answers
+    }))
+    t.Cleanup(srv.Close)
+    f.handler.client = peertube.NewClient(srv.URL, "user", "pass")
+    f.handler.metadataTimeout = 200 * time.Millisecond
+
+    start := time.Now()
+    err := f.handler.HandleFile(f.video)
+    if !errors.Is(err, ErrMetadataUnavailable) {
+        t.Errorf("HandleFile error = %v, want ErrMetadataUnavailable", err)
+    }
+    if elapsed := time.Since(start); elapsed > 2*time.Second {
+        t.Errorf("HandleFile took %s despite a 200ms metadata timeout", elapsed)
+    }
+    f.assertNotUploaded(t, err)
+}
