@@ -27,6 +27,8 @@ type fakePeerTube struct {
     t *testing.T
 
     absoluteLocation bool
+    // existing, if set, is already stored when the upload starts; init then answers 200.
+    existing []byte
     // failChunk, if set, is called for every chunk PUT with its 1-based number and
     // the chunk body; returning a status != 0 stores the first `keep` bytes and fails.
     failChunk func(n int, body []byte) (status int, keep int)
@@ -67,6 +69,11 @@ func (f *fakePeerTube) ServeHTTP(w http.ResponseWriter, r *http.Request) {
             location = "http://" + r.Host + location
         }
         w.Header().Set("Location", location)
+        if len(f.existing) > 0 {
+            f.received = append([]byte(nil), f.existing...)
+            w.WriteHeader(http.StatusOK)
+            return
+        }
         w.WriteHeader(http.StatusCreated)
     case r.URL.Path == uploadPath && r.URL.Query().Get("upload_id") != uploadID:
         http.Error(w, "upload not found", http.StatusNotFound)
@@ -122,9 +129,8 @@ func (f *fakePeerTube) handlePut(w http.ResponseWriter, r *http.Request) {
         fmt.Fprint(w, `{"video":{"id":42,"uuid":"9c9de5e8-0a1e-484a-b099-e80766180a6d","name":"clip"}}`)
         return
     }
-    if len(f.received) > 0 {
-        w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(f.received)-1))
-    }
+    // Like node-uploadx, always send Range; with nothing stored it reads "bytes=0--1"
+    w.Header().Set("Range", fmt.Sprintf("bytes=0-%d", len(f.received)-1))
     w.WriteHeader(http.StatusPermanentRedirect)
 }
 
@@ -234,6 +240,81 @@ func TestUploadResumesFromServerOffsetAfterFailedChunk(t *testing.T) {
     }
 }
 
+func TestUploadExactMultipleOfChunkSize(t *testing.T) {
+    fake := &fakePeerTube{}
+    c := newTestClient(t, fake, 64*1024)
+    path, data := writeTestVideo(t, 256*1024)
+
+    if _, err := c.Upload(path, testAttrs()); err != nil {
+        t.Fatalf("Upload: %v", err)
+    }
+    if !bytes.Equal(fake.received, data) {
+        t.Errorf("server received %d bytes that differ from the %d-byte file", len(fake.received), len(data))
+    }
+    want := []string{
+        "bytes 0-65535/262144",
+        "bytes 65536-131071/262144",
+        "bytes 131072-196607/262144",
+        "bytes 196608-262143/262144",
+    }
+    if strings.Join(fake.contentRanges, "|") != strings.Join(want, "|") {
+        t.Errorf("Content-Range headers:\n got %q\nwant %q", fake.contentRanges, want)
+    }
+}
+
+func TestUploadContinuesExistingSession(t *testing.T) {
+    path, data := writeTestVideo(t, 200*1024)
+    fake := &fakePeerTube{existing: data[:70000]}
+    c := newTestClient(t, fake, 64*1024)
+
+    if _, err := c.Upload(path, testAttrs()); err != nil {
+        t.Fatalf("Upload: %v", err)
+    }
+    if !bytes.Equal(fake.received, data) {
+        t.Errorf("server received %d bytes that differ from the %d-byte file", len(fake.received), len(data))
+    }
+    want := []string{
+        "bytes */204800",
+        "bytes 70000-135535/204800",
+        "bytes 135536-201071/204800",
+        "bytes 201072-204799/204800",
+    }
+    if strings.Join(fake.contentRanges, "|") != strings.Join(want, "|") {
+        t.Errorf("Content-Range headers:\n got %q\nwant %q", fake.contentRanges, want)
+    }
+    if len(fake.waits) != 0 {
+        t.Errorf("waits = %v, want none", fake.waits)
+    }
+}
+
+func TestUploadRetryAfterDoesNotUseRetryBudget(t *testing.T) {
+    fake := &fakePeerTube{}
+    // Three plain failures use up the retry budget; two Retry-After waits must still be allowed.
+    fake.failChunk = func(n int, body []byte) (int, int) {
+        switch {
+        case n <= 3:
+            return http.StatusInternalServerError, 0
+        case n <= 5:
+            fake.retryAfter = "300"
+            return http.StatusServiceUnavailable, 0
+        }
+        return 0, 0
+    }
+    c := newTestClient(t, fake, 64*1024)
+    path, data := writeTestVideo(t, 100*1024)
+
+    if _, err := c.Upload(path, testAttrs()); err != nil {
+        t.Fatalf("Upload: %v", err)
+    }
+    if !bytes.Equal(fake.received, data) {
+        t.Errorf("server received %d bytes that differ from the %d-byte file", len(fake.received), len(data))
+    }
+    want := append(append([]time.Duration{}, chunkRetryDelays...), 300*time.Second, 300*time.Second)
+    if fmt.Sprint(fake.waits) != fmt.Sprint(want) {
+        t.Errorf("waits = %v, want %v", fake.waits, want)
+    }
+}
+
 func TestUploadResolvesRelativeLocation(t *testing.T) {
     fake := &fakePeerTube{absoluteLocation: false}
     c := newTestClient(t, fake, 128*1024)
@@ -311,8 +392,8 @@ func TestUploadGivesUpAfterRepeatedRetryAfter(t *testing.T) {
     if fake.chunkPuts != 1+maxRetryAfterWaits {
         t.Errorf("chunk sent %d times, want %d", fake.chunkPuts, 1+maxRetryAfterWaits)
     }
-    if len(fake.waits) != maxRetryAfterWaits {
-        t.Errorf("waits = %v, want %d waits", fake.waits, maxRetryAfterWaits)
+    if want := []time.Duration{300 * time.Second, 300 * time.Second, 300 * time.Second}; fmt.Sprint(fake.waits) != fmt.Sprint(want) {
+        t.Errorf("waits = %v, want %v", fake.waits, want)
     }
     if !fake.deleted {
         t.Errorf("upload session was not deleted after giving up")
@@ -387,6 +468,7 @@ func TestNextOffset(t *testing.T) {
         {"", 0, true},
         {"bytes=0-262143", 262144, true},
         {"bytes=0-0", 1, true},
+        {"bytes=0--1", 0, true}, // what node-uploadx sends when nothing is stored
         {"0-100", 0, false},
         {"bytes=0-x", 0, false},
     }
