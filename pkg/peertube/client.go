@@ -16,6 +16,7 @@ type Client struct {
     token      string
     chunkSize  int64
     httpClient *http.Client
+    sleep      func(time.Duration) // waits between upload retries; replaced in tests
 }
 
 type authResponse struct {
@@ -73,6 +74,7 @@ func NewClient(baseURL, username, password string) *Client {
         httpClient: &http.Client{
             Timeout: 5 * time.Minute, // Per request; uploads are split into chunks
         },
+        sleep: time.Sleep,
     }
 }
 

@@ -19,8 +19,15 @@ import (
 const defaultChunkSize int64 = 10 * 1024 * 1024
 
 // chunkRetryDelays is the backoff before each retry of a failed chunk; its
-// length is the number of retries per chunk. A variable so tests can shorten it.
+// length is the number of retries per chunk.
 var chunkRetryDelays = []time.Duration{2 * time.Second, 5 * time.Second, 10 * time.Second}
+
+const (
+    // maxRetryAfterWaits bounds the server-requested (Retry-After) waits per chunk;
+    // these waits do not use up the chunkRetryDelays budget.
+    maxRetryAfterWaits = 3
+    maxRetryAfter      = 10 * time.Minute
+)
 
 // videoMimeTypes covers the default watched extensions; mime.TypeByExtension
 // depends on the OS (registry on Windows) and is only used as a fallback.
@@ -44,6 +51,8 @@ type statusError struct {
     status int
     text   string
     body   string
+    // retryAfter is the server-requested wait on 429/503; 0 if none was given.
+    retryAfter time.Duration
 }
 
 func (e *statusError) Error() string {
@@ -52,7 +61,45 @@ func (e *statusError) Error() string {
 
 func newStatusError(op string, resp *http.Response) *statusError {
     body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-    return &statusError{op: op, status: resp.StatusCode, text: resp.Status, body: string(body)}
+    se := &statusError{op: op, status: resp.StatusCode, text: resp.Status, body: string(body)}
+    if resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests {
+        se.retryAfter = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
+    }
+    return se
+}
+
+// parseRetryAfter reads a Retry-After header (delta-seconds or HTTP-date),
+// capped at maxRetryAfter. Returns 0 if the header is absent or invalid.
+func parseRetryAfter(header string, now time.Time) time.Duration {
+    if header == "" {
+        return 0
+    }
+    var wait time.Duration
+    if secs, err := strconv.ParseInt(header, 10, 64); err == nil {
+        if secs < 0 {
+            return 0
+        }
+        if secs > int64(maxRetryAfter/time.Second) {
+            return maxRetryAfter
+        }
+        wait = time.Duration(secs) * time.Second
+    } else if at, err := http.ParseTime(header); err == nil {
+        wait = at.Sub(now)
+    } else {
+        return 0
+    }
+    if wait < 0 {
+        return 0
+    }
+    return min(wait, maxRetryAfter)
+}
+
+func retryAfterOf(err error) time.Duration {
+    var se *statusError
+    if errors.As(err, &se) {
+        return se.retryAfter
+    }
+    return 0
 }
 
 func isStatus(err error, status int) bool {
@@ -216,6 +263,7 @@ func (c *Client) sendChunks(file *os.File, size int64, uploadURL string, resync 
     chunkSize := c.effectiveChunkSize()
     var offset int64
     retries := 0
+    retryAfterWaits := 0
     reauthed := false
 
     for {
@@ -236,6 +284,7 @@ func (c *Client) sendChunks(file *os.File, size int64, uploadURL string, resync 
             }
             if !resync {
                 retries = 0
+                retryAfterWaits = 0
             }
             offset = state.offset
             resync = false
@@ -251,10 +300,20 @@ func (c *Client) sendChunks(file *os.File, size int64, uploadURL string, resync 
             continue
         }
 
+        if wait := retryAfterOf(err); wait > 0 {
+            if retryAfterWaits >= maxRetryAfterWaits {
+                return nil, fmt.Errorf("uploading chunk at offset %d of %d (after %d server-requested waits): %w", offset, size, retryAfterWaits, err)
+            }
+            c.sleep(wait)
+            retryAfterWaits++
+            resync = true
+            continue
+        }
+
         if !isRetryable(err) || retries >= len(chunkRetryDelays) {
             return nil, fmt.Errorf("uploading chunk at offset %d of %d (after %d retries): %w", offset, size, retries, err)
         }
-        time.Sleep(chunkRetryDelays[retries])
+        c.sleep(chunkRetryDelays[retries])
         retries++
         resync = true
     }

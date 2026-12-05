@@ -30,6 +30,11 @@ type fakePeerTube struct {
     // failChunk, if set, is called for every chunk PUT with its 1-based number and
     // the chunk body; returning a status != 0 stores the first `keep` bytes and fails.
     failChunk func(n int, body []byte) (status int, keep int)
+    // retryAfter, if set, is sent as the Retry-After header of simulated failures.
+    retryAfter string
+
+    // waits records the client's sleeps; only touched by the client goroutine.
+    waits []time.Duration
 
     mu            sync.Mutex
     initHeaders   http.Header
@@ -103,6 +108,9 @@ func (f *fakePeerTube) handlePut(w http.ResponseWriter, r *http.Request) {
         if f.failChunk != nil {
             if status, keep := f.failChunk(f.chunkPuts, body); status != 0 {
                 f.received = append(f.received, body[:keep]...)
+                if f.retryAfter != "" {
+                    w.Header().Set("Retry-After", f.retryAfter)
+                }
                 http.Error(w, "simulated failure", status)
                 return
             }
@@ -137,11 +145,8 @@ func newTestClient(t *testing.T, fake *fakePeerTube, chunkSize int64) *Client {
     srv := httptest.NewServer(fake)
     t.Cleanup(srv.Close)
 
-    saved := chunkRetryDelays
-    chunkRetryDelays = []time.Duration{time.Millisecond, time.Millisecond, time.Millisecond}
-    t.Cleanup(func() { chunkRetryDelays = saved })
-
     c := NewClient(srv.URL, "user", "pass")
+    c.sleep = func(d time.Duration) { fake.waits = append(fake.waits, d) }
     c.token = "fresh-token"
     c.SetChunkSize(chunkSize)
     return c
@@ -258,6 +263,82 @@ func TestUploadGivesUpAndDeletesSession(t *testing.T) {
     }
     if !fake.deleted {
         t.Errorf("upload session was not deleted after giving up")
+    }
+    if want := chunkRetryDelays; fmt.Sprint(fake.waits) != fmt.Sprint(want) {
+        t.Errorf("waits = %v, want %v", fake.waits, want)
+    }
+}
+
+func TestUploadHonoursRetryAfterOnFinalChunk(t *testing.T) {
+    fake := &fakePeerTube{
+        retryAfter: "300",
+        failChunk: func(n int, body []byte) (int, int) {
+            if n == 2 || n == 3 { // the final chunk, twice
+                return http.StatusServiceUnavailable, 0
+            }
+            return 0, 0
+        },
+    }
+    c := newTestClient(t, fake, 64*1024)
+    path, data := writeTestVideo(t, 100*1024)
+
+    if _, err := c.Upload(path, testAttrs()); err != nil {
+        t.Fatalf("Upload: %v", err)
+    }
+    if !bytes.Equal(fake.received, data) {
+        t.Errorf("server received %d bytes that differ from the %d-byte file", len(fake.received), len(data))
+    }
+    if fake.deleted {
+        t.Errorf("successful upload must not be deleted")
+    }
+    want := []time.Duration{300 * time.Second, 300 * time.Second}
+    if fmt.Sprint(fake.waits) != fmt.Sprint(want) {
+        t.Errorf("waits = %v, want %v", fake.waits, want)
+    }
+}
+
+func TestUploadGivesUpAfterRepeatedRetryAfter(t *testing.T) {
+    fake := &fakePeerTube{
+        retryAfter: "300",
+        failChunk:  func(n int, body []byte) (int, int) { return http.StatusServiceUnavailable, 0 },
+    }
+    c := newTestClient(t, fake, 64*1024)
+    path, _ := writeTestVideo(t, 100*1024)
+
+    if _, err := c.Upload(path, testAttrs()); err == nil {
+        t.Fatal("expected Upload to fail")
+    }
+    if fake.chunkPuts != 1+maxRetryAfterWaits {
+        t.Errorf("chunk sent %d times, want %d", fake.chunkPuts, 1+maxRetryAfterWaits)
+    }
+    if len(fake.waits) != maxRetryAfterWaits {
+        t.Errorf("waits = %v, want %d waits", fake.waits, maxRetryAfterWaits)
+    }
+    if !fake.deleted {
+        t.Errorf("upload session was not deleted after giving up")
+    }
+}
+
+func TestParseRetryAfter(t *testing.T) {
+    now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+    tests := []struct {
+        header string
+        want   time.Duration
+    }{
+        {"", 0},
+        {"300", 300 * time.Second},
+        {"0", 0},
+        {"-5", 0},
+        {"86400", maxRetryAfter},
+        {"soon", 0},
+        {now.Add(90 * time.Second).Format(http.TimeFormat), 90 * time.Second},
+        {now.Add(-time.Minute).Format(http.TimeFormat), 0},
+        {now.Add(time.Hour).Format(http.TimeFormat), maxRetryAfter},
+    }
+    for _, tt := range tests {
+        if got := parseRetryAfter(tt.header, now); got != tt.want {
+            t.Errorf("parseRetryAfter(%q) = %v, want %v", tt.header, got, tt.want)
+        }
     }
 }
 
