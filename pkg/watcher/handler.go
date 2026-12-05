@@ -132,6 +132,8 @@ func (h *UploadHandler) HandleFile(path string) error {
             if errors.Is(err, peertube.ErrNoVideoChannel) {
                 h.logger.Printf("ERROR: no channelId in config and the PeerTube user has no video channel")
                 h.logger.Printf("No files will be uploaded until this is fixed")
+            } else if errors.Is(err, peertube.ErrAuthRejected) {
+                h.logger.Printf("ERROR: PeerTube rejected the credentials; no files will be uploaded until they are fixed")
             }
             return fmt.Errorf("%w: getting user channel: %w", ErrRetryLater, err)
         }

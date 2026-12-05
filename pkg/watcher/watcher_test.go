@@ -7,6 +7,7 @@ import (
     "os"
     "path/filepath"
     "sync"
+    "sync/atomic"
     "testing"
     "time"
 )
@@ -56,14 +57,19 @@ func writeFile(t *testing.T, path, data string) {
 
 func appendFile(t *testing.T, path, data string) {
     t.Helper()
+    if err := appendTo(path, data); err != nil {
+        t.Fatal(err)
+    }
+}
+
+func appendTo(path, data string) error {
     f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0644)
     if err != nil {
-        t.Fatal(err)
+        return err
     }
     defer f.Close()
-    if _, err := f.WriteString(data); err != nil {
-        t.Fatal(err)
-    }
+    _, err = f.WriteString(data)
+    return err
 }
 
 // expectCall waits for the handler to be called with want.
@@ -93,6 +99,14 @@ func pendingCount(w *Watcher) int {
     w.mu.Lock()
     defer w.mu.Unlock()
     return len(w.pendingFiles)
+}
+
+// changedRecorded reports whether path is being handled and marked changed.
+func (w *Watcher) changedRecorded(path string) bool {
+    w.mu.Lock()
+    defer w.mu.Unlock()
+    state, ok := w.pendingFiles[path]
+    return ok && state.status == statusUploading && state.changed
 }
 
 // statusOf returns the tracked status of path, or -1 if it is not tracked.
@@ -230,12 +244,16 @@ func TestPostponedFileIsOfferedAgain(t *testing.T) {
 }
 
 // changingHandler modifies the file during its first call, as if it were
-// still being written, then postpones it.
+// still being written, waits until the watcher has recorded the change, then
+// postpones the file.
 type changingHandler struct {
-    t     *testing.T
-    mu    sync.Mutex
-    first bool
+    w     atomic.Pointer[Watcher]
     calls chan string
+
+    mu         sync.Mutex
+    first      bool
+    err        error // from modifying the file
+    sawChanged bool  // the watcher recorded the change during the call
 }
 
 func (h *changingHandler) HandleFile(path string) error {
@@ -245,8 +263,18 @@ func (h *changingHandler) HandleFile(path string) error {
     h.mu.Unlock()
 
     if first {
-        appendFile(h.t, path, " more")
-        time.Sleep(100 * time.Millisecond) // let the event arrive during the call
+        err := appendTo(path, " more")
+        saw := false
+        for deadline := time.Now().Add(testTimeout); err == nil && time.Now().Before(deadline); {
+            if h.w.Load().changedRecorded(path) {
+                saw = true
+                break
+            }
+            time.Sleep(10 * time.Millisecond)
+        }
+        h.mu.Lock()
+        h.err, h.sawChanged = err, saw
+        h.mu.Unlock()
     }
     h.calls <- path
     if first {
@@ -256,8 +284,9 @@ func (h *changingHandler) HandleFile(path string) error {
 }
 
 func TestFileChangedDuringHandlingIsOfferedOnceAfterSettling(t *testing.T) {
-    handler := &changingHandler{t: t, calls: make(chan string, 10)}
+    handler := &changingHandler{calls: make(chan string, 10)}
     w, dir := startWatcher(t, handler)
+    handler.w.Store(w)
     w.mu.Lock()
     w.retryLaterDelay = time.Hour // only settling can bring it back in time
     w.mu.Unlock()
@@ -265,6 +294,15 @@ func TestFileChangedDuringHandlingIsOfferedOnceAfterSettling(t *testing.T) {
     writeFile(t, path, "video data")
 
     expectCall(t, handler.calls, path)
+    handler.mu.Lock()
+    err, saw := handler.err, handler.sawChanged
+    handler.mu.Unlock()
+    if err != nil {
+        t.Fatal(err)
+    }
+    if !saw {
+        t.Fatal("the change during handling was not recorded before the handler returned")
+    }
     expectCall(t, handler.calls, path)
     expectNoCall(t, handler.calls, 300*time.Millisecond)
 }
@@ -347,6 +385,34 @@ func TestFileRemovedWhileQueuedIsDropped(t *testing.T) {
 
     close(handler.release)
     expectCall(t, handler.calls, first)
+    expectNoCall(t, handler.calls, 300*time.Millisecond)
+}
+
+func TestFileRenamedWhileQueuedIsDropped(t *testing.T) {
+    handler := &blockingHandler{started: make(chan string, 1), release: make(chan struct{}), calls: make(chan string, 10)}
+    w, dir := startWatcher(t, handler)
+    first := filepath.Join(dir, "first.mp4")
+    second := filepath.Join(dir, "second.mp4")
+    renamed := filepath.Join(dir, "renamed.mp4")
+
+    writeFile(t, first, "video data")
+    select {
+    case <-handler.started:
+    case <-time.After(testTimeout):
+        t.Fatal("first file was not handled")
+    }
+
+    writeFile(t, second, "video data")
+    waitFor(t, "second file queued", func() bool { return w.statusOf(second) == statusQueued })
+    if err := os.Rename(second, renamed); err != nil {
+        t.Fatal(err)
+    }
+    waitFor(t, "old name dropped", func() bool { return w.statusOf(second) == -1 })
+
+    // The new name is a new file to the watcher
+    close(handler.release)
+    expectCall(t, handler.calls, first)
+    expectCall(t, handler.calls, renamed)
     expectNoCall(t, handler.calls, 300*time.Millisecond)
 }
 

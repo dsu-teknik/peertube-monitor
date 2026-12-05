@@ -100,3 +100,37 @@ func TestConcurrentReauthenticationLogsInOnce(t *testing.T) {
         t.Errorf("token = %q, want token-2", got)
     }
 }
+
+func TestGetUserChannelReauthenticatesOnUnauthorized(t *testing.T) {
+    var logins atomic.Int32
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        switch r.URL.Path {
+        case "/api/v1/oauth-clients/local":
+            fmt.Fprint(w, `{"client_id":"id","client_secret":"secret"}`)
+        case "/api/v1/users/token":
+            fmt.Fprintf(w, `{"access_token":"token-%d"}`, logins.Add(1))
+        case "/api/v1/users/me":
+            if r.Header.Get("Authorization") != "Bearer token-1" {
+                http.Error(w, "token expired", http.StatusUnauthorized)
+                return
+            }
+            fmt.Fprint(w, `{"videoChannels":[{"id":7}]}`)
+        default:
+            http.NotFound(w, r)
+        }
+    }))
+    t.Cleanup(srv.Close)
+
+    c := NewClient(srv.URL, "user", "pass")
+    c.token = "expired-token"
+    id, err := c.GetUserChannel()
+    if err != nil {
+        t.Fatal(err)
+    }
+    if id != 7 {
+        t.Errorf("channel = %d, want 7", id)
+    }
+    if n := logins.Load(); n != 1 {
+        t.Errorf("logged in %d times, want 1", n)
+    }
+}

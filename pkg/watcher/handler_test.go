@@ -28,6 +28,9 @@ type fakeServer struct {
     metadataDown    bool
     uploadDown      bool
     userResponse    string // body of /api/v1/users/me; "" = 503
+    rejectLogin     bool
+    logins          int
+    expiredToken    string // a token /api/v1/users/me answers 401 to
     categoryFetches int
     uploadInits     int
     initBody        map[string]interface{}
@@ -84,8 +87,17 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     case r.URL.Path == "/api/v1/oauth-clients/local":
         fmt.Fprint(w, `{"client_id":"id","client_secret":"secret"}`)
     case r.URL.Path == "/api/v1/users/token":
-        fmt.Fprint(w, `{"access_token":"token"}`)
+        if f.rejectLogin {
+            http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+            return
+        }
+        f.logins++
+        fmt.Fprintf(w, `{"access_token":"token-%d"}`, f.logins)
     case r.URL.Path == "/api/v1/users/me":
+        if f.expiredToken != "" && r.Header.Get("Authorization") == "Bearer "+f.expiredToken {
+            http.Error(w, "token expired", http.StatusUnauthorized)
+            return
+        }
         if f.userResponse == "" {
             http.Error(w, "unavailable", http.StatusServiceUnavailable)
             return
@@ -431,5 +443,43 @@ func TestRemovedFileDoesNotPassRetriesToNewFileWithSameName(t *testing.T) {
     })
     if _, inits, _ := f.server.stats(); inits != 3 {
         t.Errorf("upload attempted %d times, want 1 + 2 (full maxRetries for the new file)", inits)
+    }
+}
+
+func TestHandleFileUploadsAfterChannelLookupRejectsExpiredToken(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    f.server.setUserResponse(`{"videoChannels":[{"id":7}]}`)
+    f.server.mu.Lock()
+    f.server.expiredToken = "token-1" // the first login's token has expired by the lookup
+    f.server.mu.Unlock()
+
+    if err := f.handler.HandleFile(f.video); err != nil {
+        t.Fatalf("HandleFile: %v", err)
+    }
+    if _, _, initBody := f.server.stats(); initBody["channelId"] != float64(7) {
+        t.Errorf("uploaded channelId = %v, want 7", initBody["channelId"])
+    }
+    if _, err := os.Stat(filepath.Join(f.donePath, "clip.mp4")); err != nil {
+        t.Errorf("video not moved to done folder: %v", err)
+    }
+}
+
+func TestHandleFileReportsRejectedCredentials(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    f.server.mu.Lock()
+    f.server.rejectLogin = true
+    f.server.mu.Unlock()
+    var logs bytes.Buffer
+    f.handler.logger = log.New(&logs, "", 0)
+
+    err := f.handler.HandleFile(f.video)
+    if !errors.Is(err, peertube.ErrAuthRejected) {
+        t.Errorf("HandleFile error = %v, want ErrAuthRejected", err)
+    }
+    f.assertNotUploaded(t, err)
+    if !strings.Contains(logs.String(), "ERROR: PeerTube rejected the credentials") {
+        t.Errorf("rejected credentials not reported as an error:\n%s", logs.String())
     }
 }

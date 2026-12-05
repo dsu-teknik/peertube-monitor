@@ -219,16 +219,27 @@ func (c *Client) GetUserChannel() (int, error) {
         }
     }
 
-    req, err := http.NewRequest("GET", c.baseURL+"/api/v1/users/me", nil)
-    if err != nil {
-        return 0, fmt.Errorf("creating user request: %w", err)
-    }
+    var resp *http.Response
+    for reauthed := false; ; reauthed = true {
+        req, err := http.NewRequest("GET", c.baseURL+"/api/v1/users/me", nil)
+        if err != nil {
+            return 0, fmt.Errorf("creating user request: %w", err)
+        }
 
-    req.Header.Set("Authorization", "Bearer "+c.currentToken())
+        token := c.currentToken()
+        req.Header.Set("Authorization", "Bearer "+token)
 
-    resp, err := c.httpClient.Do(req)
-    if err != nil {
-        return 0, fmt.Errorf("user request: %w", err)
+        resp, err = c.httpClient.Do(req)
+        if err != nil {
+            return 0, fmt.Errorf("user request: %w", err)
+        }
+        if resp.StatusCode != http.StatusUnauthorized || reauthed {
+            break
+        }
+        resp.Body.Close()
+        if err := c.reauthenticate(token); err != nil {
+            return 0, fmt.Errorf("re-authenticating: %w", err)
+        }
     }
     defer resp.Body.Close()
 
