@@ -8,6 +8,7 @@ import (
     "io"
     "net/http"
     "strings"
+    "sync"
     "time"
 )
 
@@ -15,14 +16,23 @@ import (
 // rejects the login, as opposed to being unreachable.
 var ErrAuthRejected = errors.New("authentication failed")
 
+// ErrNoVideoChannel is returned by GetUserChannel when the user has no channel.
+var ErrNoVideoChannel = errors.New("user has no video channels")
+
 type Client struct {
     baseURL    string
     username   string
     password   string
-    token      string
     chunkSize  int64
     httpClient *http.Client
     sleep      func(time.Duration) // waits between upload retries; replaced in tests
+
+    tokenMu sync.Mutex // guards token
+    token   string
+
+    // authMu serialises logins, so concurrent callers that need a token
+    // wait for one login instead of each logging in.
+    authMu sync.Mutex
 }
 
 type authResponse struct {
@@ -115,7 +125,43 @@ func (t contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
     return t.base.RoundTrip(req.WithContext(t.ctx))
 }
 
+// Authenticate logs in and stores the access token.
 func (c *Client) Authenticate() error {
+    c.authMu.Lock()
+    defer c.authMu.Unlock()
+    return c.login()
+}
+
+// currentToken returns the access token, or "" when not logged in.
+func (c *Client) currentToken() string {
+    c.tokenMu.Lock()
+    defer c.tokenMu.Unlock()
+    return c.token
+}
+
+// ensureToken logs in unless a token is already held.
+func (c *Client) ensureToken() error {
+    c.authMu.Lock()
+    defer c.authMu.Unlock()
+    if c.currentToken() != "" {
+        return nil
+    }
+    return c.login()
+}
+
+// reauthenticate logs in again after the server rejected stale, unless
+// another caller has already replaced that token in the meantime.
+func (c *Client) reauthenticate(stale string) error {
+    c.authMu.Lock()
+    defer c.authMu.Unlock()
+    if c.currentToken() != stale {
+        return nil
+    }
+    return c.login()
+}
+
+// login requests a new access token. The caller must hold authMu.
+func (c *Client) login() error {
     // First get client credentials
     resp, err := c.httpClient.Get(c.baseURL + "/api/v1/oauth-clients/local")
     if err != nil {
@@ -160,27 +206,40 @@ func (c *Client) Authenticate() error {
         return fmt.Errorf("decoding auth response: %w", err)
     }
 
+    c.tokenMu.Lock()
     c.token = auth.AccessToken
+    c.tokenMu.Unlock()
     return nil
 }
 
 func (c *Client) GetUserChannel() (int, error) {
-    if c.token == "" {
-        if err := c.Authenticate(); err != nil {
+    if c.currentToken() == "" {
+        if err := c.ensureToken(); err != nil {
             return 0, fmt.Errorf("authentication required: %w", err)
         }
     }
 
-    req, err := http.NewRequest("GET", c.baseURL+"/api/v1/users/me", nil)
-    if err != nil {
-        return 0, fmt.Errorf("creating user request: %w", err)
-    }
+    var resp *http.Response
+    for reauthed := false; ; reauthed = true {
+        req, err := http.NewRequest("GET", c.baseURL+"/api/v1/users/me", nil)
+        if err != nil {
+            return 0, fmt.Errorf("creating user request: %w", err)
+        }
 
-    req.Header.Set("Authorization", "Bearer "+c.token)
+        token := c.currentToken()
+        req.Header.Set("Authorization", "Bearer "+token)
 
-    resp, err := c.httpClient.Do(req)
-    if err != nil {
-        return 0, fmt.Errorf("user request: %w", err)
+        resp, err = c.httpClient.Do(req)
+        if err != nil {
+            return 0, fmt.Errorf("user request: %w", err)
+        }
+        if resp.StatusCode != http.StatusUnauthorized || reauthed {
+            break
+        }
+        resp.Body.Close()
+        if err := c.reauthenticate(token); err != nil {
+            return 0, fmt.Errorf("re-authenticating: %w", err)
+        }
     }
     defer resp.Body.Close()
 
@@ -195,7 +254,7 @@ func (c *Client) GetUserChannel() (int, error) {
     }
 
     if len(user.VideoChannels) == 0 {
-        return 0, fmt.Errorf("user has no video channels")
+        return 0, ErrNoVideoChannel
     }
 
     return user.VideoChannels[0].ID, nil

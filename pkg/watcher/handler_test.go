@@ -1,6 +1,7 @@
 package watcher
 
 import (
+    "bytes"
     "context"
     "encoding/json"
     "errors"
@@ -25,6 +26,11 @@ import (
 type fakeServer struct {
     mu              sync.Mutex
     metadataDown    bool
+    uploadDown      bool
+    userResponse    string // body of /api/v1/users/me; "" = 503
+    rejectLogin     bool
+    logins          int
+    expiredToken    string // a token /api/v1/users/me answers 401 to
     categoryFetches int
     uploadInits     int
     initBody        map[string]interface{}
@@ -34,6 +40,18 @@ func (f *fakeServer) setMetadataDown(down bool) {
     f.mu.Lock()
     defer f.mu.Unlock()
     f.metadataDown = down
+}
+
+func (f *fakeServer) setUserResponse(body string) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.userResponse = body
+}
+
+func (f *fakeServer) setUploadDown(down bool) {
+    f.mu.Lock()
+    defer f.mu.Unlock()
+    f.uploadDown = down
 }
 
 // stats returns what the server has seen so far.
@@ -69,9 +87,28 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
     case r.URL.Path == "/api/v1/oauth-clients/local":
         fmt.Fprint(w, `{"client_id":"id","client_secret":"secret"}`)
     case r.URL.Path == "/api/v1/users/token":
-        fmt.Fprint(w, `{"access_token":"token"}`)
+        if f.rejectLogin {
+            http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+            return
+        }
+        f.logins++
+        fmt.Fprintf(w, `{"access_token":"token-%d"}`, f.logins)
+    case r.URL.Path == "/api/v1/users/me":
+        if f.expiredToken != "" && r.Header.Get("Authorization") == "Bearer "+f.expiredToken {
+            http.Error(w, "token expired", http.StatusUnauthorized)
+            return
+        }
+        if f.userResponse == "" {
+            http.Error(w, "unavailable", http.StatusServiceUnavailable)
+            return
+        }
+        fmt.Fprint(w, f.userResponse)
     case r.URL.Path == "/api/v1/videos/upload-resumable" && r.Method == http.MethodPost:
         f.uploadInits++
+        if f.uploadDown {
+            http.Error(w, "unavailable", http.StatusInternalServerError)
+            return
+        }
         f.initBody = nil
         json.NewDecoder(r.Body).Decode(&f.initBody)
         w.Header().Set("Location", "/api/v1/videos/upload-resumable?upload_id=1")
@@ -85,6 +122,7 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 type handlerFixture struct {
+    cfg       *config.Config
     server    *fakeServer
     handler   *UploadHandler
     video     string
@@ -119,6 +157,7 @@ func newHandlerFixture(t *testing.T, defaults string) *handlerFixture {
 
     client := peertube.NewClient(srv.URL, "user", "pass")
     return &handlerFixture{
+        cfg:       &cfg,
         server:    fake,
         handler:   NewUploadHandler(client, &cfg, log.New(io.Discard, "", 0)),
         video:     video,
@@ -283,4 +322,164 @@ func TestHandleFileBoundsMetadataFetch(t *testing.T) {
         t.Errorf("HandleFile took %s despite a 200ms metadata timeout", elapsed)
     }
     f.assertNotUploaded(t, err)
+}
+
+func TestWatcherRetriesFailedUploadUntilMovedToFailed(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.Watcher.MaxRetries = 3
+    f.server.setUploadDown(true)
+    before, err := os.Stat(f.video)
+    if err != nil {
+        t.Fatal(err)
+    }
+
+    // The file is never touched: only the watcher's retries bring it back
+    startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+
+    failed := filepath.Join(f.failedDir, "clip.mp4")
+    waitFor(t, "file moved to failed folder", func() bool {
+        _, err := os.Stat(failed)
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times, want 3 (maxRetries)", inits)
+    }
+    if after, err := os.Stat(failed); err != nil || !after.ModTime().Equal(before.ModTime()) {
+        t.Errorf("failed file was modified: %v", err)
+    }
+    if _, err := os.Stat(f.video); !os.IsNotExist(err) {
+        t.Errorf("video still in watch folder: %v", err)
+    }
+
+    time.Sleep(200 * time.Millisecond)
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times after the move, want 3", inits)
+    }
+}
+
+func TestWatcherPostponesWithoutUsingRetries(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`) // maxRetries 1
+    f.server.setMetadataDown(true)
+
+    startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+
+    waitFor(t, "three postponed attempts", func() bool {
+        fetches, _, _ := f.server.stats()
+        return fetches >= 3
+    })
+    if entries, _ := os.ReadDir(f.failedDir); len(entries) != 0 {
+        t.Errorf("failed folder has %d entries", len(entries))
+    }
+
+    f.server.setMetadataDown(false)
+    waitFor(t, "file moved to done folder", func() bool {
+        _, err := os.Stat(filepath.Join(f.donePath, "clip.mp4"))
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 1 {
+        t.Errorf("upload started %d times, want 1", inits)
+    }
+}
+
+func TestHandleFileWaitsForUserChannel(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    var logs bytes.Buffer
+    f.handler.logger = log.New(&logs, "", 0)
+
+    // Server error: postponed, no upload, retries untouched
+    f.assertNotUploaded(t, f.handler.HandleFile(f.video))
+    if strings.Contains(logs.String(), "ERROR") {
+        t.Errorf("unreachable channel lookup logged as a config error:\n%s", logs.String())
+    }
+
+    // No channel: a config problem, reported, file still postponed
+    f.server.setUserResponse(`{"videoChannels":[]}`)
+    err := f.handler.HandleFile(f.video)
+    if !errors.Is(err, peertube.ErrNoVideoChannel) {
+        t.Errorf("HandleFile error = %v, want ErrNoVideoChannel", err)
+    }
+    f.assertNotUploaded(t, err)
+    if !strings.Contains(logs.String(), "ERROR: no channelId") {
+        t.Errorf("missing channel not reported as an error:\n%s", logs.String())
+    }
+
+    f.server.setUserResponse(`{"videoChannels":[{"id":7}]}`)
+    if err := f.handler.HandleFile(f.video); err != nil {
+        t.Fatalf("HandleFile once the user has a channel: %v", err)
+    }
+    if _, _, initBody := f.server.stats(); initBody["channelId"] != float64(7) {
+        t.Errorf("uploaded channelId = %v, want 7", initBody["channelId"])
+    }
+}
+
+func TestRemovedFileDoesNotPassRetriesToNewFileWithSameName(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.Watcher.MaxRetries = 2
+    f.server.setUploadDown(true)
+
+    w := startWatcherIn(t, f.cfg.Watcher.WatchPath, f.handler)
+    w.mu.Lock()
+    w.uploadRetryDelay = time.Hour // the first file waits after its failure
+    w.mu.Unlock()
+
+    waitFor(t, "first attempt", func() bool {
+        _, inits, _ := f.server.stats()
+        return inits == 1 && pendingCount(w) == 1 && w.statusOf(f.video) == statusWaiting
+    })
+    if err := os.Remove(f.video); err != nil {
+        t.Fatal(err)
+    }
+    waitFor(t, "removed file dropped", func() bool { return pendingCount(w) == 0 })
+
+    w.mu.Lock()
+    w.uploadRetryDelay = 50 * time.Millisecond
+    w.mu.Unlock()
+    writeFile(t, f.video, "another video")
+
+    waitFor(t, "new file moved to failed folder", func() bool {
+        _, err := os.Stat(filepath.Join(f.failedDir, "clip.mp4"))
+        return err == nil
+    })
+    if _, inits, _ := f.server.stats(); inits != 3 {
+        t.Errorf("upload attempted %d times, want 1 + 2 (full maxRetries for the new file)", inits)
+    }
+}
+
+func TestHandleFileUploadsAfterChannelLookupRejectsExpiredToken(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    f.server.setUserResponse(`{"videoChannels":[{"id":7}]}`)
+    f.server.mu.Lock()
+    f.server.expiredToken = "token-1" // the first login's token has expired by the lookup
+    f.server.mu.Unlock()
+
+    if err := f.handler.HandleFile(f.video); err != nil {
+        t.Fatalf("HandleFile: %v", err)
+    }
+    if _, _, initBody := f.server.stats(); initBody["channelId"] != float64(7) {
+        t.Errorf("uploaded channelId = %v, want 7", initBody["channelId"])
+    }
+    if _, err := os.Stat(filepath.Join(f.donePath, "clip.mp4")); err != nil {
+        t.Errorf("video not moved to done folder: %v", err)
+    }
+}
+
+func TestHandleFileReportsRejectedCredentials(t *testing.T) {
+    f := newHandlerFixture(t, `{"category":"Sports"}`)
+    f.cfg.PeerTube.Defaults.ChannelID = 0
+    f.server.mu.Lock()
+    f.server.rejectLogin = true
+    f.server.mu.Unlock()
+    var logs bytes.Buffer
+    f.handler.logger = log.New(&logs, "", 0)
+
+    err := f.handler.HandleFile(f.video)
+    if !errors.Is(err, peertube.ErrAuthRejected) {
+        t.Errorf("HandleFile error = %v, want ErrAuthRejected", err)
+    }
+    f.assertNotUploaded(t, err)
+    if !strings.Contains(logs.String(), "ERROR: PeerTube rejected the credentials") {
+        t.Errorf("rejected credentials not reported as an error:\n%s", logs.String())
+    }
 }

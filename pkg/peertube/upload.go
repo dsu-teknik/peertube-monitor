@@ -145,8 +145,8 @@ func (c *Client) effectiveChunkSize() int64 {
 // it from disk in chunks. A failed chunk is retried from the offset the server
 // reports; when retries run out the upload session is cancelled.
 func (c *Client) Upload(videoPath string, attrs VideoAttributes) (*uploadResponse, error) {
-    if c.token == "" {
-        if err := c.Authenticate(); err != nil {
+    if c.currentToken() == "" {
+        if err := c.ensureToken(); err != nil {
             return nil, fmt.Errorf("authentication required: %w", err)
         }
     }
@@ -193,7 +193,8 @@ func (c *Client) initResumableUpload(videoPath string, size int64, attrs VideoAt
         if err != nil {
             return "", false, fmt.Errorf("creating upload init request: %w", err)
         }
-        req.Header.Set("Authorization", "Bearer "+c.token)
+        token := c.currentToken()
+        req.Header.Set("Authorization", "Bearer "+token)
         req.Header.Set("Content-Type", "application/json")
         req.Header.Set("X-Upload-Content-Length", strconv.FormatInt(size, 10))
         req.Header.Set("X-Upload-Content-Type", videoMimeType(videoPath))
@@ -206,7 +207,7 @@ func (c *Client) initResumableUpload(videoPath string, size int64, attrs VideoAt
             break
         }
         resp.Body.Close()
-        if err := c.Authenticate(); err != nil {
+        if err := c.reauthenticate(token); err != nil {
             return "", false, fmt.Errorf("re-authenticating: %w", err)
         }
     }
@@ -277,6 +278,7 @@ func (c *Client) sendChunks(file *os.File, size int64, uploadURL string, resync 
     for {
         var state *uploadState
         var err error
+        token := c.currentToken()
         if resync {
             state, err = c.queryUploadOffset(uploadURL, size)
         } else {
@@ -301,7 +303,7 @@ func (c *Client) sendChunks(file *os.File, size int64, uploadURL string, resync 
 
         if isStatus(err, http.StatusUnauthorized) && !reauthed {
             reauthed = true
-            if aerr := c.Authenticate(); aerr != nil {
+            if aerr := c.reauthenticate(token); aerr != nil {
                 return nil, fmt.Errorf("re-authenticating: %w", aerr)
             }
             resync = true
@@ -361,7 +363,7 @@ func (c *Client) queryUploadOffset(uploadURL string, size int64) (*uploadState, 
 // doUploadRequest sends a PUT to the upload session and interprets
 // 308 (incomplete, Range tells what is stored) and 200 (video created).
 func (c *Client) doUploadRequest(req *http.Request, op string) (*uploadState, error) {
-    req.Header.Set("Authorization", "Bearer "+c.token)
+    req.Header.Set("Authorization", "Bearer "+c.currentToken())
 
     resp, err := c.httpClient.Do(req)
     if err != nil {
@@ -395,7 +397,7 @@ func (c *Client) cancelResumableUpload(uploadURL string) {
     }
     // PeerTube documents Content-Length: 0 as required; "identity" makes Go send it for DELETE
     req.TransferEncoding = []string{"identity"}
-    req.Header.Set("Authorization", "Bearer "+c.token)
+    req.Header.Set("Authorization", "Bearer "+c.currentToken())
 
     resp, err := c.httpClient.Do(req)
     if err != nil {

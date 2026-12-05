@@ -27,6 +27,8 @@ type UploadHandler struct {
     client     *peertube.Client
     config     *config.Config
     logger     *log.Logger
+
+    retryMu    sync.Mutex // guards retryCount
     retryCount map[string]int
 
     metadataTimeout time.Duration // limit for a metadata fetch before an upload
@@ -126,7 +128,14 @@ func (h *UploadHandler) HandleFile(path string) error {
         var err error
         channelID, err = h.client.GetUserChannel()
         if err != nil {
-            return fmt.Errorf("getting user channel: %w", err)
+            // Like unresolved metadata: the file stays and keeps its upload retries
+            if errors.Is(err, peertube.ErrNoVideoChannel) {
+                h.logger.Printf("ERROR: no channelId in config and the PeerTube user has no video channel")
+                h.logger.Printf("No files will be uploaded until this is fixed")
+            } else if errors.Is(err, peertube.ErrAuthRejected) {
+                h.logger.Printf("ERROR: PeerTube rejected the credentials; no files will be uploaded until they are fixed")
+            }
+            return fmt.Errorf("%w: getting user channel: %w", ErrRetryLater, err)
         }
         h.logger.Printf("Using default channel ID: %d", channelID)
     }
@@ -186,21 +195,34 @@ func (h *UploadHandler) handleSuccess(path string) error {
         h.logger.Printf("Deleted: %s", path)
     }
 
-    // Clear retry count
-    delete(h.retryCount, path)
+    h.clearRetryCount(path)
     return nil
+}
+
+// Forget clears the upload attempts counted for path. The watcher calls it
+// when it stops tracking the file, so a new file with the same name starts afresh.
+func (h *UploadHandler) Forget(path string) {
+    h.clearRetryCount(path)
+}
+
+func (h *UploadHandler) clearRetryCount(path string) {
+    h.retryMu.Lock()
+    defer h.retryMu.Unlock()
+    delete(h.retryCount, path)
 }
 
 func (h *UploadHandler) handleFailure(path string, uploadErr error) error {
     h.logger.Printf("Upload failed: %v", uploadErr)
 
     // Increment retry count
+    h.retryMu.Lock()
     h.retryCount[path]++
     retries := h.retryCount[path]
+    h.retryMu.Unlock()
 
     if retries < h.config.Watcher.MaxRetries {
         h.logger.Printf("Will retry (%d/%d)", retries, h.config.Watcher.MaxRetries)
-        return uploadErr
+        return fmt.Errorf("%w: %w", ErrUploadFailed, uploadErr)
     }
 
     // Max retries reached, move to failed folder
@@ -230,8 +252,7 @@ func (h *UploadHandler) handleFailure(path string, uploadErr error) error {
         h.logger.Printf("Renamed to: %s", failedPath)
     }
 
-    // Clear retry count
-    delete(h.retryCount, path)
+    h.clearRetryCount(path)
     return nil
 }
 
