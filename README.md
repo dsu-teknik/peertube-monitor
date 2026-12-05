@@ -17,7 +17,8 @@ Automatic video uploader for PeerTube. Monitors a folder for new video files and
 ## Requirements
 
 - Go 1.21 or later (for building)
-- PeerTube instance with valid credentials
+- PeerTube 3.2 or later with valid credentials (uploads use the resumable upload API, added in v3.2.0); 3.4 or later recommended, as v3.4.0 fixed resumable-upload bugs such as a silent 500 after upload
+- If PeerTube is behind nginx, the `upload-resumable` location block from PeerTube's sample nginx config must be present (its pattern changed in v6.0)
 
 ## Installation
 
