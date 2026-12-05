@@ -14,10 +14,11 @@ type Config struct {
 }
 
 type PeerTubeConfig struct {
-    URL      string        `json:"url"`
-    Username string        `json:"username"`
-    Password string        `json:"password"`
-    Defaults VideoDefaults `json:"defaults"`
+    URL         string        `json:"url"`
+    Username    string        `json:"username"`
+    Password    string        `json:"password"`
+    ChunkSizeMB int           `json:"chunkSizeMB,omitempty"` // resumable upload chunk size; 0 = default (10 MB)
+    Defaults    VideoDefaults `json:"defaults"`
 }
 
 type VideoDefaults struct {

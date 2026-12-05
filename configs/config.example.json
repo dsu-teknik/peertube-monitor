@@ -3,6 +3,7 @@
     "url": "https://peertube.example.com",
     "username": "",
     "password": "",
+    "chunkSizeMB": 10,
     "defaults": {
       "channelId": 0,
       "category": "Sports",

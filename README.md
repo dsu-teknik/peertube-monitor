@@ -107,6 +107,7 @@ go build -o peertube-monitor.exe ./cmd/monitor
     "url": "https://your-peertube-instance.com",
     "username": "",
     "password": "",
+    "chunkSizeMB": 10,
     "defaults": {
       "category": "Sports",
       "licence": "Public Domain Dedication",
@@ -141,6 +142,7 @@ go build -o peertube-monitor.exe ./cmd/monitor
 - **url** – Your PeerTube instance URL (can use `PEERTUBE_URL` env var)
 - **username** – Your PeerTube username (can use `PEERTUBE_USERNAME` env var)
 - **password** – Your PeerTube password (can use `PEERTUBE_PASSWORD` env var)
+- **chunkSizeMB** – Optional. Videos are uploaded with PeerTube's resumable upload API in chunks of this many MB (default 10). Each chunk must finish within 5 minutes, so lower it on slow links; a failed chunk is retried up to 3 times from where the server left off
 - **defaults.category** – Default video category (string name or number ID, e.g., `"Sports"` or `5`)
 - **defaults.licence** – Default license (string name or number ID, e.g., `"Public Domain Dedication"` or `7`)
 - **defaults.language** – Language code (e.g., "da", "en")

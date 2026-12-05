@@ -54,6 +54,7 @@ func main() {
         cfg.PeerTube.Username,
         cfg.PeerTube.Password,
     )
+    client.SetChunkSize(int64(cfg.PeerTube.ChunkSizeMB) * 1024 * 1024)
 
     // Validate credentials are configured
     if cfg.PeerTube.URL == "" || cfg.PeerTube.Username == "" || cfg.PeerTube.Password == "" {
