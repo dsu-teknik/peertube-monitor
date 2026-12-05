@@ -1,6 +1,7 @@
 package watcher
 
 import (
+    "context"
     "encoding/json"
     "errors"
     "fmt"
@@ -12,7 +13,9 @@ import (
     "path/filepath"
     "strings"
     "sync"
+    "sync/atomic"
     "testing"
+    "time"
 
     "github.com/dsu-teknik/peertube-monitor/pkg/config"
     "github.com/dsu-teknik/peertube-monitor/pkg/peertube"
@@ -210,7 +213,7 @@ func TestResolveMetadataFetchesOnceUnderConcurrency(t *testing.T) {
         wg.Add(1)
         go func() {
             defer wg.Done()
-            if _, err := f.handler.ResolveMetadata(); err != nil {
+            if _, err := f.handler.ResolveMetadata(context.Background()); err != nil {
                 t.Error(err)
             }
         }()
@@ -219,5 +222,45 @@ func TestResolveMetadataFetchesOnceUnderConcurrency(t *testing.T) {
 
     if fetches, _, _ := f.server.stats(); fetches != 1 {
         t.Errorf("metadata fetched %d times, want 1", fetches)
+    }
+}
+
+func TestResolveMetadataGivesUpWhenContextExpires(t *testing.T) {
+    var slow atomic.Bool
+    slow.Store(true)
+    srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if slow.Load() {
+            // A server that silently drops packets: no answer until the client gives up
+            <-r.Context().Done()
+            return
+        }
+        (&fakeServer{}).ServeHTTP(w, r)
+    }))
+    t.Cleanup(srv.Close)
+
+    var cfg config.Config
+    if err := json.Unmarshal([]byte(`{"peertube":{"defaults":{"category":"Sports"}}}`), &cfg); err != nil {
+        t.Fatal(err)
+    }
+    handler := NewUploadHandler(peertube.NewClient(srv.URL, "user", "pass"), &cfg, log.New(io.Discard, "", 0))
+
+    ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+    defer cancel()
+    start := time.Now()
+    _, err := handler.ResolveMetadata(ctx)
+    if !errors.Is(err, ErrMetadataUnavailable) {
+        t.Errorf("error = %v, want ErrMetadataUnavailable", err)
+    }
+    if elapsed := time.Since(start); elapsed > 2*time.Second {
+        t.Errorf("ResolveMetadata took %s despite a 200ms deadline", elapsed)
+    }
+
+    // The expired startup context does not affect later, lazy resolution
+    slow.Store(false)
+    if _, err := handler.ResolveMetadata(context.Background()); err != nil {
+        t.Fatalf("lazy resolution after startup timeout: %v", err)
+    }
+    if cfg.PeerTube.Defaults.Category != 5 {
+        t.Errorf("category = %d, want 5", cfg.PeerTube.Defaults.Category)
     }
 }

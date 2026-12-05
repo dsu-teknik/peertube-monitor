@@ -1,17 +1,24 @@
 package main
 
 import (
+    "context"
     "errors"
     "flag"
     "fmt"
     "log"
     "os"
     "sort"
+    "time"
 
     "github.com/dsu-teknik/peertube-monitor/pkg/config"
     "github.com/dsu-teknik/peertube-monitor/pkg/peertube"
     "github.com/dsu-teknik/peertube-monitor/pkg/watcher"
 )
+
+// startupCheckTimeout bounds the total time of the startup login and metadata
+// fetch, so a silently unreachable server cannot delay the service start
+// beyond the Windows service manager's start window (~30 s).
+const startupCheckTimeout = 15 * time.Second
 
 var (
     version = "dev"
@@ -66,9 +73,13 @@ func main() {
         logger.Printf("Please edit config file and restart service")
         logger.Printf("Config location: %s", *configPath)
     } else {
-        // Test authentication only if credentials are provided
+        ctx, cancel := context.WithTimeout(context.Background(), startupCheckTimeout)
+        defer cancel()
+
+        // Test authentication only if credentials are provided. This is only a
+        // check: uploads log in again with the main client when they need to.
         logger.Printf("Authenticating with PeerTube server: %s", cfg.PeerTube.URL)
-        if err := client.Authenticate(); err != nil {
+        if err := client.WithContext(ctx).Authenticate(); err != nil {
             logger.Printf("WARNING: Authentication failed: %v", err)
             logger.Printf("Service will start but uploads will fail until credentials are fixed")
         } else {
@@ -78,7 +89,7 @@ func main() {
         // Resolve video defaults now so a misconfiguration is reported at startup.
         // If the server is unreachable, uploads wait until it can be resolved.
         logger.Printf("Fetching video metadata from PeerTube server...")
-        metadata, err := handler.ResolveMetadata()
+        metadata, err := handler.ResolveMetadata(ctx)
         if metadata != nil {
             logger.Printf("Available categories: %d options", len(metadata.Categories))
             if *verbose {

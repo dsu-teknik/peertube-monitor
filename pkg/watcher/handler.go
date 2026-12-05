@@ -1,6 +1,7 @@
 package watcher
 
 import (
+    "context"
     "errors"
     "fmt"
     "log"
@@ -41,9 +42,9 @@ func NewUploadHandler(client *peertube.Client, cfg *config.Config, logger *log.L
 // ResolveMetadata fetches the server's categories, licences and privacy levels
 // and resolves the configured video defaults against them. After the first
 // success the result is kept and further calls return (nil, nil) without a fetch.
-// A fetch failure wraps ErrMetadataUnavailable; any other error means a
-// configured value matches no option on the server.
-func (h *UploadHandler) ResolveMetadata() (*peertube.Metadata, error) {
+// A fetch failure, including ctx expiring, wraps ErrMetadataUnavailable; any
+// other error means a configured value matches no option on the server.
+func (h *UploadHandler) ResolveMetadata(ctx context.Context) (*peertube.Metadata, error) {
     h.metadataMu.Lock()
     defer h.metadataMu.Unlock()
 
@@ -51,7 +52,7 @@ func (h *UploadHandler) ResolveMetadata() (*peertube.Metadata, error) {
         return nil, nil
     }
 
-    metadata, err := h.client.FetchMetadata()
+    metadata, err := h.client.WithContext(ctx).FetchMetadata()
     if err != nil {
         return nil, fmt.Errorf("%w: %w", ErrMetadataUnavailable, err)
     }
@@ -80,7 +81,7 @@ func describeOption(options map[string]string, id int) string {
 // resolvedDefaults returns the resolved category, licence and privacy,
 // resolving them first if that has not succeeded yet.
 func (h *UploadHandler) resolvedDefaults() (category, licence, privacy int, err error) {
-    if _, err := h.ResolveMetadata(); err != nil {
+    if _, err := h.ResolveMetadata(context.Background()); err != nil {
         return 0, 0, 0, err
     }
 

@@ -1,6 +1,7 @@
 package peertube
 
 import (
+    "context"
     "encoding/json"
     "fmt"
     "io"
@@ -76,6 +77,37 @@ func NewClient(baseURL, username, password string) *Client {
         },
         sleep: time.Sleep,
     }
+}
+
+// WithContext returns a client for the same server and credentials whose
+// requests are all bound to ctx, so its deadline limits their total time.
+// The returned client starts unauthenticated; its token is not shared with c.
+func (c *Client) WithContext(ctx context.Context) *Client {
+    base := c.httpClient.Transport
+    if base == nil {
+        base = http.DefaultTransport
+    }
+    return &Client{
+        baseURL:   c.baseURL,
+        username:  c.username,
+        password:  c.password,
+        chunkSize: c.chunkSize,
+        httpClient: &http.Client{
+            Timeout:   c.httpClient.Timeout,
+            Transport: contextTransport{ctx: ctx, base: base},
+        },
+        sleep: c.sleep,
+    }
+}
+
+// contextTransport sends every request with its context replaced by ctx.
+type contextTransport struct {
+    ctx  context.Context
+    base http.RoundTripper
+}
+
+func (t contextTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+    return t.base.RoundTrip(req.WithContext(t.ctx))
 }
 
 func (c *Client) Authenticate() error {
