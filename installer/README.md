@@ -62,7 +62,7 @@ The MSI installer provides:
 **Development machine:**
 - Windows 10/11 or Windows Server 2019+
 - .NET SDK 6.0 or later
-- WiX Toolset v5: `dotnet tool install --global wix`
+- WiX Toolset v5: `dotnet tool install --global wix --version 5.0.2`
 - Go 1.21+ (for building the executable)
 
 **Target machine (installer only):**
@@ -153,7 +153,7 @@ The `UpgradeCode` GUID identifies the product family. Change it only if creating
 
 **Build fails with "wix not found":**
 ```powershell
-dotnet tool install --global wix
+dotnet tool install --global wix --version 5.0.2
 ```
 
 **Build fails with ".NET SDK not found":**

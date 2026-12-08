@@ -79,17 +79,17 @@ try {
     }
     else {
         Write-Host "  ! WiX not found, installing..." -ForegroundColor Yellow
-        & dotnet tool install --global wix
+        & dotnet tool install --global wix --version 5.0.2
         if ($LASTEXITCODE -ne 0) {
             Write-Error "Failed to install WiX Toolset"
             exit 1
         }
     }
 
-    # Add extensions to WiX cache (required for v6)
+    # Add extensions to WiX cache (pinned to WiX v5)
     Write-Host "  Adding WiX extensions..." -ForegroundColor Yellow
-    & wix extension add WixToolset.UI.wixext --global 2>$null
-    & wix extension add WixToolset.Util.wixext --global 2>$null
+    & wix extension add WixToolset.UI.wixext/5.0.2 --global 2>$null
+    & wix extension add WixToolset.Util.wixext/5.0.2 --global 2>$null
 }
 catch {
     Write-Error "Failed to check/install WiX Toolset: $_"
