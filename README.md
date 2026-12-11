@@ -63,7 +63,7 @@ GOOS=windows GOARCH=amd64 go build -o peertube-monitor.exe ./cmd/monitor
 
 **Prerequisites:**
 - .NET SDK (for WiX v5)
-- WiX Toolset v5: `dotnet tool install --global wix`
+- WiX Toolset v5: `dotnet tool install --global wix --version 5.0.2`
 
 ```powershell
 # Build with default version (1.0.0)

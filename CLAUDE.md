@@ -42,7 +42,7 @@ The project includes a WiX Toolset installer for Windows deployments.
 
 **Prerequisites:**
 - .NET SDK (for WiX v5)
-- WiX Toolset v5: `dotnet tool install --global wix`
+- WiX Toolset v5: `dotnet tool install --global wix --version 5.0.2`
 
 **Build MSI installer:**
 ```powershell
